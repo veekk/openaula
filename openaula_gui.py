@@ -937,10 +937,11 @@ class MainWindow(QMainWindow):
 
     def refresh(self):
         def got(r):
-            (path, model), s = r
+            (path, model, conn), s = r
             self._last_status = s
             ok = model == 0xCD
-            self.status_lbl.setText(f"● Connected — {path}" if ok else f"● Unknown model {model:#04x} on {path}")
+            self.status_lbl.setText(f"● Connected via {conn} — {path}" if ok else
+                                    f"● Unknown model {model:#04x} on {path}")
             self.status_lbl.setStyleSheet("color: #27ae60;" if ok else "color: #e67e22;")
             self.lighting.load(s)
             self.window_status_changed(s)

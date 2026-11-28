@@ -15,6 +15,7 @@
 static FILE *logf;
 static int (*real_ioctl)(int, unsigned long, ...);
 static ssize_t (*real_write)(int, const void *, size_t);
+static ssize_t (*real_read)(int, void *, size_t);
 
 static int is_hidraw(int fd) {
     char p[64], t[256];
@@ -56,4 +57,13 @@ ssize_t write(int fd, const void *b, size_t n) {
     if (!real_write) real_write = dlsym(RTLD_NEXT, "write");
     if (is_hidraw(fd)) dump("WRITE", fd, b, n);
     return real_write(fd, b, n);
+}
+
+// Replies from the 2.4 GHz receiver arrive as input reports. Only the vendor
+// config channel (report 0x13) is logged, so keyboard/mouse input never is.
+ssize_t read(int fd, void *b, size_t n) {
+    if (!real_read) real_read = dlsym(RTLD_NEXT, "read");
+    ssize_t r = real_read(fd, b, n);
+    if (r > 0 && ((unsigned char *)b)[0] == 0x13 && is_hidraw(fd)) dump("READ", fd, b, (size_t)r);
+    return r;
 }

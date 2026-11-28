@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 OpenAula contributors
 """
-OpenAula — open-source Linux configurator for the AULA F75 (wired, Sinowealth 258a:010c).
+OpenAula — open-source Linux configurator for the AULA F75 (cable 258a:010c or 2.4 GHz receiver 3554:fa09).
 
 Protocol reverse-engineered from the vendor app (OemDrv.exe) running under Wine.
 All traffic is HID feature report 0x06, 520 bytes:
@@ -20,9 +20,18 @@ All traffic is HID feature report 0x06, 520 bytes:
 Config block: byte 10 = effect, byte 9 = 1 for Self-define, and
 byte 56+2*effect = brightness (0-9), byte 57+2*effect = speed<<4 | colour slot (7 = rainbow).
 """
-import argparse, fcntl, glob, json, os, sys, time
+import argparse, fcntl, glob, json, os, select, sys, time
 
 VID, PID = 0x258A, 0x010C
+RX_VID, RX_PID = 0x3554, 0xFA09   # 2.4 GHz receiver ("CX 2.4G Wireless Receiver")
+
+# Over 2.4 GHz the same payloads travel in 20-byte output/input reports (report 0x13):
+#   13 cmd total_chunks chunk_index (page<<4 | chunk_len) data[14] checksum(sum of bytes 0..18)
+# Each written chunk is echoed back as an acknowledgement. Command numbers differ from the cable.
+RX_REPORT, RX_CHUNK = 0x13, 14
+# wired cmd -> wireless cmd: config, palette, per-key RGB, key map, macros
+RX_WRITE_CMD = {0x04: 0x04, 0x0A: 0x09, 0x06: 0x02, 0x03: 0x01, 0x05: 0x03}
+RX_READ_CONFIG, RX_INFO, RX_STATUS = 0x44, 0x05, 0x07
 REPORT_LEN = 520
 _CONFIG = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
 STATE_PATH = os.path.join(_CONFIG, "openaula", "state.json")
@@ -152,9 +161,13 @@ class Keyboard:
     def __init__(self, dry_run=False):
         self.dry = dry_run
         self.fd = None
+        self.wireless = False
         self.path = self.find()
         if not self.path:
-            die("AULA F75 (258a:010c) not found — is it plugged in by cable?")
+            self.path = self.find(RX_VID, RX_PID)
+            self.wireless = bool(self.path)
+        if not self.path:
+            die("AULA F75 not found — plug in the cable or the 2.4 GHz receiver")
         try:
             self.fd = os.open(self.path, os.O_RDWR)
         except PermissionError:
@@ -173,15 +186,82 @@ class Keyboard:
         self.close()
 
     @staticmethod
-    def find():
+    def find(vid=VID, pid=PID):
         for dev in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
             try:
                 ue = open(os.path.join(dev, "device/uevent")).read()
             except OSError:
                 continue
-            if f"HID_ID=0003:0000{VID:04X}:0000{PID:04X}" in ue and "input1" in ue:
+            if f"HID_ID=0003:0000{vid:04X}:0000{pid:04X}" in ue and "input1" in ue:
                 return "/dev/" + os.path.basename(dev)
         return None
+
+    # ---- 2.4 GHz transport
+    @staticmethod
+    def _rx_packet(cmd, total, idx, data=b"", page=0):
+        b = bytearray(20)
+        b[0:5] = bytes([RX_REPORT, cmd, total, idx, (page << 4) | len(data)])
+        b[5:5 + len(data)] = data
+        b[19] = sum(b[:19]) & 0xFF
+        return bytes(b)
+
+    def _rx_read(self, timeout):
+        """Next config-channel reply (report 0x13), or None. Other input reports
+        (typing, media keys) also arrive here and are dropped unread."""
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+                return None
+            r = os.read(self.fd, 64)
+            if len(r) >= 20 and r[0] == RX_REPORT and (sum(r[:19]) & 0xFF) == r[19]:
+                return r
+
+    def _rx_drain(self):
+        while self._rx_read(0):
+            pass
+
+    def _rx_send(self, pkt):
+        if self.dry:
+            print(f"  OUT {pkt.hex(' ')}")
+            return
+        os.write(self.fd, pkt)
+
+    def _rx_request(self, cmd, tries=6):
+        """Read-type wireless command: returns the reassembled payload."""
+        for _ in range(tries):
+            self._rx_drain()
+            os.write(self.fd, self._rx_packet(cmd, 1, 0))
+            chunks, total = {}, None
+            while True:
+                r = self._rx_read(0.4)
+                if r is None:
+                    break
+                if r[1] != cmd:
+                    continue
+                total = r[2]
+                chunks[r[3]] = r[5:5 + (r[4] & 0x0F)]
+                if len(chunks) == total:
+                    return b"".join(chunks[i] for i in range(total))
+        die("no complete reply from the keyboard over 2.4 GHz — is it switched on and in 2.4 GHz mode?")
+
+    def _rx_write(self, cmd, payload, page=0):
+        parts = [payload[i:i + RX_CHUNK] for i in range(0, len(payload), RX_CHUNK)] or [b""]
+        for idx, part in enumerate(parts):
+            pkt = self._rx_packet(cmd, len(parts), idx, part, page)
+            if self.dry:
+                self._rx_send(pkt)
+                continue
+            for _ in range(4):
+                self._rx_drain()
+                os.write(self.fd, pkt)
+                r = self._rx_read(0.3)
+                while r is not None and r[1] != cmd:
+                    r = self._rx_read(0.3)
+                if r == pkt:          # the keyboard echoes each chunk it received
+                    break
+            else:
+                die(f"keyboard did not acknowledge chunk {idx + 1}/{len(parts)} over 2.4 GHz")
 
     def set_feature(self, buf):
         buf = bytearray(buf) + bytearray(REPORT_LEN - len(buf))
@@ -208,16 +288,36 @@ class Keyboard:
         return r
 
     def write(self, cmd, payload, page=0):
+        if self.wireless:
+            if cmd not in RX_WRITE_CMD:
+                die(f"command {cmd:#x} isn't supported over 2.4 GHz — connect the cable for this")
+            if cmd == 0x03 and page >= 2:
+                # Only layers 0-1 were seen over 2.4 GHz; the layer-2/3 encoding is unverified and
+                # sending it may corrupt the key map. Never send it wirelessly.
+                if payload == EMPTY_LAYER:
+                    return
+                die("the Fn2 layer can only be written over the cable — connect it and try again")
+            return self._rx_write(RX_WRITE_CMD[cmd], payload, page)
         n = len(payload)
         self.set_feature(bytes([0x06, cmd, page, 0, 1, 0, n & 0xff, n >> 8]) + payload)
 
     def model(self):
+        if self.wireless:
+            return self._rx_request(RX_INFO)[5]
         return self.query(0x82, 6, page=1)[13]
 
     def read_config(self):
-        cfg = bytearray(self.query(0x84, 0x80)[8:136])
+        if self.wireless:
+            cfg = bytearray(self._rx_request(RX_READ_CONFIG))
+        else:
+            cfg = bytearray(self.query(0x84, 0x80)[8:136])
         if cfg[126:128] != b"\x5a\xa5":
             die("config block looks invalid (no 5A A5 trailer) — refusing to write anything")
+        if cfg[13:21] == cfg[0:8]:
+            # seen after the vendor app glued a duplicated 2.4 GHz chunk into the block: every
+            # setting after byte 13 is shifted. Writing it back would keep the keyboard broken.
+            die("config block read from the keyboard is corrupted (shifted settings) — "
+                "refusing to write. Connect the cable and run: openaula repair-config")
         return cfg
 
 
@@ -351,6 +451,8 @@ def describe_entry(e, short=False):
     return e
 
 
+EMPTY_LAYER = bytes(508) + b"\x00\x00\x5a\xa5"  # a key-map page with no entries
+
 LED_COUNT = 126  # per-key data is planar: R[126], G[126], B[126], padded to 384 bytes
 
 
@@ -374,8 +476,9 @@ def effect_id(name):
 
 
 def device_info():
+    """-> (hidraw path, model byte, connection: "cable" or "2.4 GHz")"""
     with Keyboard() as kb:
-        return kb.path, kb.model()
+        return kb.path, kb.model(), "2.4 GHz" if kb.wireless else "cable"
 
 
 def get_status():
@@ -437,9 +540,33 @@ def apply_keycolors(colors, brightness=None, dry_run=False):
         save_state(st)
 
 
+# Settings part (bytes 0-55) of a config block read from a working F75. Bytes 9-10 (effect) are set per use.
+GOOD_SETTINGS = bytes.fromhex("0003030100000404070001200100000000000100020100ff0a00000001000301"
+                              "000000000000000000000000000000000000000000000000")
+
+
+def repair_config(dry_run=False):
+    """Rewrite the settings part of the config with known-good values; keeps lighting (bytes 56+)."""
+    with Keyboard(dry_run) as kb:
+        if kb.wireless:
+            die("repair needs the cable — connect it and try again")
+        raw = bytearray(kb.query(0x84, 0x80)[8:136])
+        if raw[126:128] != b"\x5a\xa5":
+            die("config block has no 5A A5 trailer — not touching it")
+        eff = raw[10] if raw[10] in EFFECTS else 1
+        new = bytearray(GOOD_SETTINGS) + raw[56:]
+        new[9], new[10] = (1 if eff == 21 else 0), eff
+        kb.write(0x04, bytes(new))
+
+
+def cmd_repair(a):
+    repair_config(a.dry_run)
+    print("config settings restored (lighting kept)")
+
+
 def cmd_info(a):
-    path, m = device_info()
-    print(f"device: {path}  model byte: {m:#04x}" + ("  (AULA F75)" if m == 0xCD else "  (unknown model!)"))
+    path, m, conn = device_info()
+    print(f"device: {path} via {conn}  model byte: {m:#04x}" + ("  (AULA F75)" if m == 0xCD else "  (unknown model!)"))
 
 
 def cmd_status(a):
@@ -658,6 +785,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="check the keyboard is detected").set_defaults(f=cmd_info)
     sub.add_parser("status", help="show current lighting").set_defaults(f=cmd_status)
+    sub.add_parser("repair-config", help="restore known-good keyboard settings if keys stop working "
+                   "(cable only)").set_defaults(f=cmd_repair)
     p = sub.add_parser("light", help="set lighting effect")
     p.add_argument("effect", help="name or number (see: openaula effects)")
     p.add_argument("-b", "--brightness", type=int, help="0-9")

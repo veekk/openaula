@@ -14,6 +14,7 @@ Lighting effects, per-key RGB, key remapping, Fn/Fn2 layers and macros. No Wine 
 
 - **Lighting:** all 18 hardware effects, plus Off and Custom. Brightness 0–9, speed 0–4, colour or rainbow.
 - **Per-key colours:** paint keys on a drawn F75 layout. The keyboard stores the colours, so they survive replugging.
+- **Cable or 2.4 GHz:** every feature works over both the cable and the 2.4 GHz receiver.
 - **Key remapping:** remap to any key, a shortcut such as Ctrl+Shift+T, a modifier, a media key, Fn or Fn2, or *Disabled*.
 - **Fn and Fn2 layers:** see what every key does while Fn is held and change it. The Fn key itself can be remapped too.
 - **Macros:** text (`git status⏎`) or key sequences (`ctrl+a ctrl+c`), with a delay per event, on any layer.
@@ -25,7 +26,10 @@ Lighting effects, per-key RGB, key remapping, Fn/Fn2 layers and macros. No Wine 
 | Keyboard | Connection | USB ID | Status |
 |---|---|---|---|
 | AULA F75 | USB cable | `258a:010c` (shows up as "BY Tech Gaming Keyboard") | ✅ working |
-| AULA F75 | 2.4 GHz dongle / Bluetooth | — | ❌ not supported yet |
+| AULA F75 | 2.4 GHz receiver | `3554:fa09` ("CX 2.4G Wireless Receiver") | ✅ working |
+| AULA F75 | Bluetooth | — | ❌ not supported |
+
+OpenAula uses the cable when it's connected, and the 2.4 GHz receiver otherwise. `openaula info` shows which one it's using.
 
 Other Sinowealth-based AULA boards (F87, F99, …) probably use the same protocol, but their key layouts differ, and they're untested.
 `openaula info` reports the keyboard's model byte (`0xCD` = F75).
@@ -38,7 +42,7 @@ The CLI needs nothing beyond Python.
 ```bash
 git clone <this repo> ~/Projects/openaula
 cd ~/Projects/openaula
-sudo ./install.sh --udev      # once: let your user access the keyboard without root
+sudo ./install.sh --udev      # once: let your user access the keyboard (cable + 2.4 GHz) without root
 ./install.sh --autostart      # openaula + openaula-gui in ~/.local/bin, app-menu entry, tray on login
 ```
 
@@ -47,7 +51,7 @@ The launchers are symlinks into this folder, so keep the folder where it is, or 
 
 ### Permissions (udev rule)
 
-By default only root can open the keyboard's `/dev/hidraw*` device. [`60-openaula.rules`](60-openaula.rules) grants access with
+By default only root can open the keyboard's `/dev/hidraw*` device. [`60-openaula.rules`](60-openaula.rules) covers both the cable and the 2.4 GHz receiver. It grants access with
 `TAG+="uaccess"`, which gives it only to the user logged in at the machine. That's safer than the `MODE="0666"`
 rules found in many guides, which let every account on the machine write to the keyboard.
 
@@ -123,6 +127,7 @@ openaula macros                                 # list
 openaula macro f12 --clear
 
 openaula reset-keys                             # factory key map on all layers, removes macros
+openaula repair-config                          # restore known-good settings if keys stop working (cable)
 openaula -n light fixed                         # dry run: print the packets instead of sending
 openaula keys                                   # key names
 openaula targets                                # remap targets
@@ -134,15 +139,21 @@ The keyboard can report its lighting settings, but not its key map, palette colo
 OpenAula keeps those in `~/.config/openaula/state.json` and sends the full set each time, the same way the vendor app does.
 If you change things with the vendor app on Windows, OpenAula won't see those changes. Its next write replaces them with its own saved settings.
 
+> **Don't use the vendor app over 2.4 GHz under Wine.** The radio sometimes delivers a chunk twice. The vendor app then writes a
+> corrupted settings block back, and the keyboard stops sending key presses. OpenAula drops duplicate chunks, and it refuses to write a
+> block that shows this damage. If it already happened, fix it with `openaula repair-config` over the cable.
+
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| `AULA F75 (258a:010c) not found` | Use the USB cable. The 2.4 GHz and Bluetooth modes aren't supported. Check `lsusb \| grep 258a`. |
+| `AULA F75 not found` | Plug in the cable, or switch the keyboard to 2.4 GHz with the receiver plugged in. Bluetooth isn't supported. Check `lsusb \| grep -E '258a\|3554'`. |
+| `no complete reply … over 2.4 GHz` | The keyboard is asleep or out of range. Press a key to wake it and try again. |
 | `no permission for /dev/hidrawN` | `sudo ./install.sh --udev`, then replug the keyboard. |
 | A macro key does nothing | Macros can only type US-layout ASCII. All macros together must fit in 512 bytes, and the GUI shows how much is used. |
 | Fn layer unreachable | Something replaced Fn. Run `openaula remap fn default`, or map another key to `fn`. |
 | "Press a key…" doesn't capture a combo | The desktop (e.g. KWin) took the shortcut first. Pick the key in the grid and tick the modifiers instead. |
+| **Keyboard stopped typing entirely**, but lighting still works | Its settings block is corrupted. Connect the cable and run `openaula repair-config`. It restores the known-good settings and keeps your lighting. |
 | Want factory settings back | `openaula reset-keys` and `openaula keycolor --clear`. Lighting can be set from the GUI. |
 
 ## Project layout
@@ -198,6 +209,30 @@ Key-map entry types: `00` key (`mods` bitmask + HID usage), `02` consumer/media 
 (`03 01 01 NN`), `07` built-in system function, `08` built-in lighting function, `0d` layer key (`0d 00` = Fn,
 `0d 01` = Fn2; the vendor app also writes these to pages 1–2).
 
+### Over the 2.4 GHz receiver
+
+The same payloads travel in **20-byte output/input reports** (report `0x13`) on the receiver's interface 1:
+
+```
+13  cmd  total_chunks  chunk_index  (layer<<4 | chunk_len)  data[14]  checksum (sum of bytes 0–18)
+```
+
+Payloads are split into 14-byte chunks, and the keyboard echoes each chunk back as an acknowledgement.
+For a read, the host sends a single request packet and the keyboard streams back all the chunks.
+Chunks can be dropped over the radio, so the host repeats the request until it has them all.
+The command numbers differ from the cable:
+
+| Function | Cable | 2.4 GHz |
+|---|---|---|
+| status / device info | `0x82` | `0x07` / `0x05` (model at data byte 5) |
+| read / write config | `0x84` / `0x04` | `0x44` / `0x04` |
+| palette | `0x0a` | `0x09` |
+| per-key RGB | `0x06` | `0x02` |
+| key map | `0x03` (page byte) | `0x01` (layer in the high nibble of the length byte) |
+| macros | `0x05` | `0x03` |
+
+The keyboard also sends status messages on its own (`13 0a …`).
+
 Macro event (4 bytes): `[0x80 if key down | type<<4 | delay bits 19–16] [delay 15–8] [delay 7–0] [code]`,
 type 0 = key, 1 = modifier (`E0`–`E7`), 2 = mouse button; delay in ms.
 
@@ -206,7 +241,9 @@ The same index is used for the key map and for per-key colours.
 
 ## Not done yet
 
-- 2.4 GHz dongle and Bluetooth modes.
+- Bluetooth mode.
+- Writing the Fn2 layer over 2.4 GHz (its layer marker is unverified). Use the cable for Fn2 changes.
+- Battery level over 2.4 GHz. The keyboard does report it (`13 0a … 05 64 01 00` = 100 %, charging), but OpenAula doesn't show it yet.
 - Effect direction setting; macro repeat modes; mouse moves and clicks inside macros; non-US macro layouts.
 - Names for some built-in Fn functions (shown as `SysNN` / `LtNN`).
 - Live per-key streaming (command `0x08`), for things like audio visualisers.
