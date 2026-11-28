@@ -20,7 +20,9 @@ All traffic is HID feature report 0x06, 520 bytes:
 Config block: byte 10 = effect, byte 9 = 1 for Self-define, and
 byte 56+2*effect = brightness (0-9), byte 57+2*effect = speed<<4 | colour slot (7 = rainbow).
 """
-import argparse, fcntl, glob, json, os, select, sys, time
+import argparse, fcntl, glob, json, os, select, sys, tempfile, time
+
+VERSION = "0.3.0"
 
 VID, PID = 0x258A, 0x010C
 RX_VID, RX_PID = 0x3554, 0xFA09   # 2.4 GHz receiver ("CX 2.4G Wireless Receiver")
@@ -89,6 +91,36 @@ DEFAULT_L1 = {0: '07000004', 1: '07000008', 2: '08020000', 4: '08000001', 7: '07
 
 class AulaError(Exception):
     pass
+
+
+def _write_json(path, data, indent=None):
+    """Write atomically (temp file + rename) so a crash or a concurrent reader never sees half a file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=indent)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _read_json(path):
+    """Parsed JSON, None if missing. A damaged file is kept aside as *.broken and treated as missing."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        try:
+            os.replace(path, path + ".broken")
+        except OSError:
+            pass
+        print(f"warning: {path} was damaged; moved it to {path}.broken and started fresh", file=sys.stderr)
+        return None
 
 
 def die(msg):
@@ -321,6 +353,37 @@ class Keyboard:
         return cfg
 
 
+# ---------------------------------------------------------------- battery (2.4 GHz status messages)
+# The keyboard sends status messages on its own over the receiver: report 0x13, cmd 0x0a.
+# Payload "05 LL FF ..": LL = battery percent, FF bit 0x10 = charging (cable plugged in).
+# It sends them when something changes (plugging in, waking up), so a reader has to listen.
+BATTERY_PATH = os.path.join(_CONFIG, "openaula", "battery.json")
+
+
+def parse_status(report):
+    """Battery dict from a raw receiver input report, or None if it isn't a battery message."""
+    r = bytes(report)
+    if len(r) < 20 or r[0] != RX_REPORT or r[1] != 0x0A or (sum(r[:19]) & 0xFF) != r[19]:
+        return None
+    data = r[5:5 + (r[4] & 0x0F)]
+    if len(data) >= 3 and data[0] == 0x05 and data[1] <= 100:
+        return {"level": data[1], "charging": bool(data[2] & 0x10), "time": time.time()}
+    return None
+
+
+def load_battery():
+    b = _read_json(BATTERY_PATH)
+    return b if isinstance(b, dict) and {"level", "charging", "time"} <= b.keys() else None
+
+
+def save_battery(b):
+    _write_json(BATTERY_PATH, b)
+
+
+def receiver_path():
+    return Keyboard.find(RX_VID, RX_PID)
+
+
 # ---------------------------------------------------------------- state (things the device can't read back)
 def load_state():
     if not os.path.exists(STATE_PATH) and os.path.exists(_OLD_STATE_PATH):
@@ -330,9 +393,9 @@ def load_state():
             os.rmdir(os.path.dirname(_OLD_STATE_PATH))
         except OSError:
             pass
-    st = {}
-    if os.path.exists(STATE_PATH):
-        st = json.load(open(STATE_PATH))
+    st = _read_json(STATE_PATH)
+    if not isinstance(st, dict):
+        st = {}
     st.setdefault("remap", {})          # {matrix index (str): entry hex}
     st.setdefault("keycolors", {})      # {matrix index (str): RRGGBB}
     st.setdefault("palette", {})        # {effect id (str): [7 x RRGGBB]}
@@ -342,8 +405,7 @@ def load_state():
 
 
 def save_state(st):
-    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-    json.dump(st, open(STATE_PATH, "w"), indent=1)
+    _write_json(STATE_PATH, st, indent=1)
 
 
 def palette_payload(st):
@@ -412,6 +474,8 @@ _LIGHT = {"0301": "Brightness +", "0302": "Brightness −", "0401": "Effect spee
 _LIGHT_SHORT = {"0301": "Br +", "0302": "Br −", "0401": "Spd +", "0402": "Spd −"}
 _MEDIA_SHORT = {"mute": "Mute", "volup": "Vol +", "voldown": "Vol −", "play": "Play", "next": "Next",
                 "prev": "Prev", "stop": "Stop", "calc": "Calc", "mail": "Mail", "browser": "Web"}
+_MOD_SHORT = {"lctrl": "Ctrl", "lshift": "Shift", "lalt": "Alt", "lwin": "Win",
+              "rctrl": "RCtrl", "rshift": "RShift", "ralt": "RAlt", "rwin": "RWin"}
 _SHORT = {"printscreen": "PrtSc", "scrolllock": "ScrLk", "pause": "Pause", "insert": "Ins", "home": "Home",
           "pgup": "PgUp", "pgdn": "PgDn", "delete": "Del", "backspace": "Bksp", "capslock": "Caps",
           "escape": "Esc", "esc": "Esc", "enter": "Enter", "space": "Space", "tab": "Tab", "menu": "Menu"}
@@ -424,11 +488,10 @@ def describe_entry(e, short=False):
     if e == "00000000":
         return "None" if short else "Disabled"
     if typ == 0x00:
-        mods = [m.replace("l", "", 1) if short else m for m, bit in MODS.items() if b[1] & bit]
+        mods = [_MOD_SHORT[m] if short else m for m, bit in MODS.items() if b[1] & bit]
         code = next((k for k, v in USAGES.items() if v == b[3]), f"0x{b[3]:02x}") if b[3] else ""
         if short:
             code = _SHORT.get(code, code.upper() if len(code) <= 3 else code.capitalize())
-            mods = [m.capitalize() for m in mods]
         return "+".join(mods + ([code] if code else []))
     if typ == 0x02:
         u = (b[2] << 8) | b[3]
@@ -509,15 +572,19 @@ def apply_light(eff, brightness=None, speed=None, color=None, rainbow=False, dry
             if speed is not None:
                 if not 0 <= speed <= 4: die("speed is 0-4")
                 cfg[si] = (speed << 4) | (cfg[si] & 0x0f)
+            palette_changed = False
             if rainbow:
                 cfg[si] = (cfg[si] & 0xf0) | 7
             elif color:
                 pal = list(st["palette"].get(str(eff), DEFAULT_PALETTE))
-                pal[0] = parse_rgb(color)
+                new = parse_rgb(color)
+                # send the 512-byte palette only when needed: it is the slow part over 2.4 GHz
+                palette_changed = pal[0] != new or str(eff) not in st["palette"] or (cfg[si] & 0x0f) != 0
+                pal[0] = new
                 st["palette"][str(eff)] = pal
                 cfg[si] = (cfg[si] & 0xf0) | 0
         kb.write(0x04, bytes(cfg))
-        if eff and eff != 21:
+        if eff and eff != 21 and palette_changed:
             kb.write(0x0a, palette_payload(st))
         if eff == 21:
             kb.write(0x06, keycolor_payload(st))
@@ -525,17 +592,23 @@ def apply_light(eff, brightness=None, speed=None, color=None, rainbow=False, dry
         save_state(st)
 
 
-def apply_keycolors(colors, brightness=None, dry_run=False):
-    """colors: {matrix index: RRGGBB} for the whole board; switches to the custom effect."""
+def apply_keycolors(colors, brightness=None, dry_run=False, overlay=None):
+    """colors: {matrix index: RRGGBB} for the whole board; switches to the custom effect.
+    overlay: extra {matrix index: RRGGBB} drawn on top (e.g. a battery indicator) but not saved."""
     st = load_state()
     st["keycolors"] = {str(int(k)): parse_rgb(v) for k, v in colors.items()}
+    sent = dict(st)
+    if overlay:
+        sent["keycolors"] = {**st["keycolors"], **{str(int(k)): parse_rgb(v) for k, v in overlay.items()}}
+    if brightness is not None and not 0 <= brightness <= 9:
+        die("brightness is 0-9")
     with Keyboard(dry_run) as kb:
         cfg = kb.read_config()
         cfg[10], cfg[9] = 21, 1
         if brightness is not None:
             cfg[56 + 42] = brightness
         kb.write(0x04, bytes(cfg))
-        kb.write(0x06, keycolor_payload(st))
+        kb.write(0x06, keycolor_payload(sent))
     if not dry_run:
         save_state(st)
 
@@ -570,6 +643,11 @@ def cmd_info(a):
 
 
 def cmd_status(a):
+    bat = load_battery()
+    if bat:
+        mins = int((time.time() - bat["time"]) / 60)
+        print(f"battery:    {bat['level']}%{' (charging)' if bat['charging'] else ''}, "
+              f"reported {mins} min ago")
     s = get_status()
     print(f"effect:     {s['effect']} ({EFFECTS.get(s['effect'], '?')})")
     if s["effect"]:
@@ -782,6 +860,7 @@ def cmd_list(a):
 def main():
     ap = argparse.ArgumentParser(prog="openaula", description=__doc__.split("\n")[1])
     ap.add_argument("-n", "--dry-run", action="store_true", help="print packets instead of writing")
+    ap.add_argument("--version", action="version", version=f"OpenAula {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="check the keyboard is detected").set_defaults(f=cmd_info)
     sub.add_parser("status", help="show current lighting").set_defaults(f=cmd_status)
@@ -825,6 +904,10 @@ def main():
         a.f(a)
     except AulaError as e:
         print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as e:
+        print(f"error: lost contact with the keyboard ({e.strerror or e}) — was it unplugged or switched off?",
+              file=sys.stderr)
         sys.exit(1)
 
 

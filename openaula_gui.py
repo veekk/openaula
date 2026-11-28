@@ -4,22 +4,23 @@
 """OpenAula GUI + tray icon for the AULA F75. Uses the same protocol code as the CLI (openaula.py)."""
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import openaula as core  # noqa: E402
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QByteArray, QEvent, QObject, QRectF, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, Signal  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QGridLayout, QGroupBox, QHBoxLayout, QScrollArea, QToolButton,
-    QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QRadioButton,
-    QSlider, QSpinBox, QStackedWidget, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
+    QRadioButton, QSlider, QSpinBox, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
 )
 
 APP_NAME = "OpenAula"
-ABOUT = ("<b>OpenAula</b><br>Open-source Linux configurator for the AULA F75 keyboard "
+ABOUT = (f"<b>OpenAula {core.VERSION}</b><br>Open-source Linux configurator for the AULA F75 keyboard "
          "(lighting, per-key colours, key remaps, Fn layers and macros).<br><br>"
          "Not affiliated with or endorsed by AULA. Protocol reverse-engineered from the vendor app.")
 
@@ -101,6 +102,224 @@ class _Job(QRunnable):
             self.sig.done.emit(self.on_done, r)
 
 
+class BatteryWatcher(QThread):
+    """Listens on the 2.4 GHz receiver for the keyboard's battery messages.
+    Every other input report (typing, media keys) is read and dropped without being looked at."""
+    battery = Signal(dict)
+
+    def __init__(self):
+        super().__init__()
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+        self.wait(2000)
+
+    def run(self):
+        import select
+        while not self._stop:
+            path = core.receiver_path()
+            if not path:
+                self.msleep(3000)
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                self.msleep(3000)
+                continue
+            try:
+                while not self._stop:
+                    if not select.select([fd], [], [], 0.5)[0]:
+                        continue
+                    b = core.parse_status(os.read(fd, 64))
+                    if b:
+                        core.save_battery(b)
+                        self.battery.emit(b)
+            except OSError:
+                pass  # receiver unplugged: wait and reopen
+            finally:
+                os.close(fd)
+            self.msleep(1000)
+
+
+def battery_text(b, long=False):
+    if not b:
+        return "Battery: waiting for the keyboard to report" if long else ""
+    mins = int((time.time() - b["time"]) / 60)
+    ago = "just now" if mins < 1 else (f"{mins} min ago" if mins < 60 else f"{mins // 60} h ago")
+    charge = " ⚡ charging" if b["charging"] else ""
+    return f"Battery {b['level']}%{charge}" + (f" · reported {ago}" if long else "")
+
+
+# ---------------------------------------------------------------- GUI settings (~/.config/openaula/settings.json)
+SETTINGS_PATH = os.path.join(core._CONFIG, "openaula", "settings.json")
+AUTOSTART_PATH = os.path.join(core._CONFIG, "autostart", "openaula.desktop")
+DEFAULT_SETTINGS = {
+    "tray_icon": "battery",      # "battery": keyboard + battery-level bar; "keyboard": plain icon
+    "notify_low": True, "low_level": 20, "critical_level": 10,
+    "notify_full": True,         # tell me when charging reaches 100 %
+    "close_to_tray": True,       # window close button hides to the tray instead of quitting
+    "start_hidden": True,        # autostart starts in the tray, without opening the window
+    "geometry": "",              # last window size/position (Qt saveGeometry, base64)
+    "kb_indicator": "off",       # battery shown on the keys (Custom effect): "off", "key" or "gauge"
+    "kb_indicator_key": "esc",   # the key used by the "key" indicator
+    "low_alert": False,          # switch to red breathing at the critical level
+    "alert_restore": None,       # lighting to go back to after a low-battery alert
+}
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    saved = core._read_json(SETTINGS_PATH)
+    if isinstance(saved, dict):
+        s.update({k: v for k, v in saved.items() if k in DEFAULT_SETTINGS})
+    return s
+
+
+def save_settings(s):
+    core._write_json(SETTINGS_PATH, s, indent=1)
+
+
+def autostart_enabled():
+    return os.path.exists(AUTOSTART_PATH)
+
+
+def set_autostart(on, hidden):
+    if not on:
+        if os.path.exists(AUTOSTART_PATH):
+            os.remove(AUTOSTART_PATH)
+        return
+    import shutil
+    exe = shutil.which("openaula-gui") or os.path.realpath(__file__)
+    os.makedirs(os.path.dirname(AUTOSTART_PATH), exist_ok=True)
+    with open(AUTOSTART_PATH, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=OpenAula\n"
+                "Comment=AULA F75 lighting, keys and battery in the tray\n"
+                f"Exec={exe}{' --tray' if hidden else ''}\nIcon=input-keyboard\nTerminal=false\n"
+                "X-GNOME-Autostart-enabled=true\n")
+
+
+STALE_BATTERY_S = 12 * 3600   # older readings are drawn greyed out
+
+
+def battery_color(level, value=1.0):
+    """Green (100 %) → yellow (50 %) → red (0 %), as pure colours that look right on the keyboard's LEDs."""
+    level = max(0, min(100, level))
+    return QColor.fromHsvF(level / 100 * 120 / 360, 1.0, value)
+
+
+GAUGE_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+ALERT_LIGHT = {"effect": 2, "brightness": 9, "speed": 4, "rainbow": False, "color": "ff0000"}   # red breathing
+
+
+def battery_overlay(settings, b):
+    """{matrix index: RRGGBB} drawn over the Custom painting to show the battery, or {}."""
+    mode = settings.get("kb_indicator", "off")
+    if mode == "off" or not b:
+        return {}
+    if mode == "key":
+        name = settings.get("kb_indicator_key", "esc")
+        return {core.KEYS[name]: battery_color(b["level"]).name()[1:]} if name in core.KEYS else {}
+    # gauge: key 1 = 10 % (red) … key 0 = 100 % (green); lit up to the level, rounded up
+    lit = max(1, -(-b["level"] // 10))
+    return {core.KEYS[k]: (battery_color(100 * i / 9).name()[1:] if i < lit else "000000")
+            for i, k in enumerate(GAUGE_KEYS)}
+
+
+def battery_pixmap(b, size=64, fg=None):
+    """A battery glyph: fill = level, colour by level, bolt when charging, '?' when unknown."""
+    fg = QColor(fg or "#eff0f1")
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    s = size / 64
+    body = QRectF(3 * s, 12 * s, 51 * s, 40 * s)
+    p.setPen(QPen(fg, 5 * s))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(body, 7 * s, 7 * s)
+    p.setPen(Qt.NoPen)
+    p.setBrush(fg)
+    p.drawRoundedRect(QRectF(55 * s, 24 * s, 7 * s, 16 * s), 2 * s, 2 * s)          # terminal
+    inner = body.adjusted(7 * s, 7 * s, -7 * s, -7 * s)
+    if not b:
+        f = QFont()
+        f.setPixelSize(int(26 * s))
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(fg)
+        p.drawText(body, Qt.AlignCenter, "?")
+    else:
+        level = max(0, min(100, b["level"]))
+        col = battery_color(level)
+        if time.time() - b.get("time", 0) > STALE_BATTERY_S:
+            col = QColor("#7f8c8d")
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(inner.x(), inner.y(), max(3 * s, inner.width() * level / 100), inner.height()),
+                          2 * s, 2 * s)
+        if b["charging"]:
+            bolt = QPainterPath()
+            cx, cy = body.center().x(), body.center().y()
+            for i, (dx, dy) in enumerate([(4, -19), (-11, 3), (-1, 3), (-5, 19), (11, -4), (1, -4)]):
+                (bolt.moveTo if i == 0 else bolt.lineTo)(cx + dx * s, cy + dy * s)
+            bolt.closeSubpath()
+            p.setPen(QPen(QColor("#232629"), 2 * s))
+            p.setBrush(QColor("#fdbc4b"))
+            p.drawPath(bolt)
+    p.end()
+    return pm
+
+
+def keyboard_battery_pixmap(b, size=64, fg=None):
+    """Tray icon: a keyboard (so it's clearly the keyboard) with a battery bar along the bottom.
+    Bar colour/length = level, bolt = charging, empty dashed bar = unknown, grey = old reading."""
+    fg = QColor(fg or "#eff0f1")
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    s = size / 64
+    # keyboard body with three rows of keys and a space bar
+    kb = QRectF(2.5 * s, 3 * s, 59 * s, 36 * s)
+    p.setPen(QPen(fg, 4.5 * s))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(kb, 7 * s, 7 * s)
+    p.setPen(Qt.NoPen)
+    p.setBrush(fg)
+    for row, y in enumerate((10, 20)):                       # two rows of five big keys
+        for i in range(5):
+            p.drawRoundedRect(QRectF((10 + row * 2.5 + i * 9.5) * s, y * s, 6.5 * s, 6 * s), 1.5 * s, 1.5 * s)
+    p.drawRoundedRect(QRectF(17 * s, 30 * s, 30 * s, 5 * s), 1.5 * s, 1.5 * s)   # space bar
+    # battery bar
+    bar = QRectF(2.5 * s, 44 * s, 54 * s, 17 * s)
+    p.setPen(QPen(fg, 3.5 * s, Qt.DashLine if not b else Qt.SolidLine))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(bar, 4.5 * s, 4.5 * s)
+    p.setPen(Qt.NoPen)
+    p.setBrush(fg)
+    p.drawRoundedRect(QRectF(57.5 * s, 48 * s, 4.5 * s, 9 * s), 1.5 * s, 1.5 * s)   # terminal
+    if b:
+        level = max(0, min(100, b["level"]))
+        col = battery_color(level)
+        if time.time() - b.get("time", 0) > STALE_BATTERY_S:
+            col = QColor("#7f8c8d")
+        inner = bar.adjusted(4 * s, 4 * s, -4 * s, -4 * s)
+        p.setBrush(col)
+        p.drawRoundedRect(QRectF(inner.x(), inner.y(), max(3 * s, inner.width() * level / 100), inner.height()),
+                          1.5 * s, 1.5 * s)
+        if b["charging"]:
+            bolt = QPainterPath()
+            cx, cy = bar.center().x(), bar.center().y()
+            for i, (dx, dy) in enumerate([(2.5, -9), (-6, 1.5), (-0.5, 1.5), (-2.5, 9), (6, -1.5), (0.5, -1.5)]):
+                (bolt.moveTo if i == 0 else bolt.lineTo)(cx + dx * s, cy + dy * s)
+            bolt.closeSubpath()
+            p.setPen(QPen(QColor("#232629"), 1.5 * s))
+            p.setBrush(QColor("#fdbc4b"))
+            p.drawPath(bolt)
+    p.end()
+    return pm
+
+
 class Device(QObject):
     """Runs openaula calls off the UI thread, strictly one after another."""
     error = Signal(str)
@@ -148,22 +367,38 @@ class KeyboardView(QWidget):
         self._drag_button = None
         self._last = None
         self.setMouseTracking(True)
-        self.setMinimumSize(560, 230)
+        self.setMinimumSize(520, 200)
+        sp = self.sizePolicy()
+        sp.setHeightForWidth(True)
+        self.setSizePolicy(sp)
+
+    PAD = 8
+    MAX_WIDEN = 1.8   # keys may get up to 80 % wider than tall, so the board fills wide / short areas
 
     def sizeHint(self):
-        return QSize(800, 330)
+        return QSize(800, self.heightForWidth(800))
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        # square keys at this width; the layout gives any extra height to other widgets
+        return int((w - 2 * self.PAD) / LAYOUT_W * LAYOUT_H + 2 * self.PAD)
 
     def _geom(self):
-        pad = 8
-        unit = min((self.width() - 2 * pad) / LAYOUT_W, (self.height() - 2 * pad) / LAYOUT_H)
-        ox = (self.width() - unit * LAYOUT_W) / 2
-        oy = (self.height() - unit * LAYOUT_H) / 2
-        return unit, ox, oy
+        pad = self.PAD
+        ux = (self.width() - 2 * pad) / LAYOUT_W
+        uy = (self.height() - 2 * pad) / LAYOUT_H
+        uy = min(uy, ux)                       # never taller than square
+        ux = min(ux, uy * self.MAX_WIDEN)      # at most 40 % wider than tall
+        ox = (self.width() - ux * LAYOUT_W) / 2
+        oy = pad + ((self.height() - 2 * pad) - uy * LAYOUT_H) / 2
+        return ux, uy, ox, oy
 
     def key_rect(self, x, y, w):
-        unit, ox, oy = self._geom()
-        g = unit * 0.06
-        return QRectF(ox + x * unit + g, oy + y * unit + g, w * unit - 2 * g, unit - 2 * g)
+        ux, uy, ox, oy = self._geom()
+        g = min(ux, uy) * 0.06
+        return QRectF(ox + x * ux + g, oy + y * uy + g, w * ux - 2 * g, uy - 2 * g)
 
     def key_at(self, pos):
         for name, x, y, w in LAYOUT:
@@ -177,7 +412,8 @@ class KeyboardView(QWidget):
         pal = self.palette()
         base = pal.window().color()
         dark = base.lightness() < 128
-        unit, _, _ = self._geom()
+        ux, uy, _, _ = self._geom()
+        unit = uy
         f = QFont(self.font())
         f.setPixelSize(max(9, int(unit * 0.26)))
         small = QFont(f)
@@ -188,7 +424,8 @@ class KeyboardView(QWidget):
             cap = QColor("#2b2d31") if dark else QColor("#e9eaee")
             path = QPainterPath()
             if name == "knob":
-                path.addEllipse(r)
+                d = min(r.width(), r.height())
+                path.addEllipse(QRectF(r.center().x() - d / 2, r.center().y() - d / 2, d, d))
             else:
                 path.addRoundedRect(r, unit * 0.12, unit * 0.12)
             p.fillPath(path, cap)
@@ -196,7 +433,11 @@ class KeyboardView(QWidget):
                 glow = QColor(fill)
                 glow.setAlpha(230)
                 inner = QPainterPath()
-                inner.addRoundedRect(r.adjusted(3, 3, -3, -3), unit * 0.09, unit * 0.09)
+                if name == "knob":
+                    d = min(r.width(), r.height()) - 6
+                    inner.addEllipse(QRectF(r.center().x() - d / 2, r.center().y() - d / 2, d, d))
+                else:
+                    inner.addRoundedRect(r.adjusted(3, 3, -3, -3), unit * 0.09, unit * 0.09)
                 p.fillPath(inner, glow)
             sel = name == self.selected
             pen = QPen(pal.highlight().color() if sel else (QColor("#44474d") if dark else QColor("#b9bcc4")),
@@ -265,46 +506,116 @@ class ColorButton(QPushButton):
             self.changed.emit(c)
 
 
-# ---------------------------------------------------------------- tabs
+PRESET_COLOURS = ["#ff0000", "#ff7f00", "#ffd000", "#00ff00", "#00ffd0", "#00aaff",
+                  "#0000ff", "#8000ff", "#ff00c8", "#ffffff"]
+
+
+class Swatches(QWidget):
+    """A row of one-click preset colours."""
+    picked = Signal(QColor)
+
+    def __init__(self, colours=PRESET_COLOURS):
+        super().__init__()
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
+        for c in colours:
+            b = QToolButton()
+            b.setFixedSize(24, 24)
+            b.setToolTip(c)
+            b.setStyleSheet(f"QToolButton {{ background:{c}; border:1px solid palette(mid); border-radius:12px; }}"
+                            "QToolButton:hover { border:2px solid palette(highlight); }")
+            b.clicked.connect(lambda _=False, c=c: self.picked.emit(QColor(c)))
+            h.addWidget(b)
+        h.addStretch()
+
+
+def preview_colours(eff, colour, rainbow):
+    """Static keyboard preview for an effect: one colour, a rainbow across the board, or dark (Off)."""
+    if eff == 0:
+        return {}
+    if eff in HAS_COLOUR and not rainbow:
+        return {n: QColor(colour) for n, *_ in LAYOUT if n != "knob"}
+    return {n: QColor.fromHsvF(min(x / LAYOUT_W, 0.999), 0.85, 1.0) for n, x, _, _ in LAYOUT if n != "knob"}
+
+
 class LightingTab(QWidget):
+    """Effect + controls on top, full-width keyboard below: a preview, or the paint canvas for Custom."""
+
     def __init__(self, dev):
         super().__init__()
         self.dev = dev
         self.loading = False
+        self.gen = 0   # newest change wins: older queued writes are skipped
         self.timer = QTimer(self, singleShot=True, interval=250, timeout=self.apply)
+        self.overlay = lambda: {}          # set by the app: battery indicator drawn over the painting
+        self.user_changed = lambda: None   # set by the app: called when you change lighting yourself
 
+        # --- controls
         self.effect = QComboBox()
         for k, v in EFFECT_LABELS.items():
             self.effect.addItem(v, k)
+        self.effect.setMaxVisibleItems(len(EFFECT_LABELS))
+        self.effect.setMinimumWidth(220)
         self.bright = QSlider(Qt.Horizontal, minimum=0, maximum=9, pageStep=1)
         self.speed = QSlider(Qt.Horizontal, minimum=0, maximum=4, pageStep=1)
         self.bright_lbl, self.speed_lbl = QLabel(), QLabel()
         self.colour = ColorButton()
         self.rainbow = QCheckBox("Rainbow")
+        self.swatches = Swatches()
+        # custom-effect brush
+        self.brush = ColorButton("#00aaff")
+        self.brush_swatches = Swatches()
+        fill = QPushButton("Fill all")
+        clear = QPushButton("Clear")
 
-        form = QFormLayout()
-        form.addRow("Effect", self.effect)
-        form.addRow("Brightness", self._with_label(self.bright, self.bright_lbl))
-        form.addRow("Speed", self._with_label(self.speed, self.speed_lbl))
+        self.form = form = QFormLayout()
+        form.addRow("Effect", self.effect)                                        # row 0
+        form.addRow("Brightness", self._with_label(self.bright, self.bright_lbl))  # row 1
+        form.addRow("Speed", self._with_label(self.speed, self.speed_lbl))         # row 2
         crow = QHBoxLayout()
         crow.addWidget(self.colour)
+        crow.addWidget(self.swatches, 1)
         crow.addWidget(self.rainbow)
-        crow.addStretch()
-        form.addRow("Colour", crow)
-        box = QGroupBox("Lighting")
-        box.setLayout(form)
-        hint = QLabel("Changes are sent to the keyboard as you make them.")
-        hint.setForegroundRole(QPalette.PlaceholderText)
+        form.addRow("Colour", crow)                                               # row 3
+        brow = QHBoxLayout()
+        brow.addWidget(self.brush)
+        brow.addWidget(self.brush_swatches, 1)
+        brow.addWidget(fill)
+        brow.addWidget(clear)
+        form.addRow("Brush", brow)                                                # row 4
+
+        # --- keyboard
+        self.kb = KeyboardView(paint_mode=False)
+        self.paint = {}            # Custom colours being edited (key name -> QColor)
+        self.hint = QLabel()
+        self.hint.setForegroundRole(QPalette.PlaceholderText)
+        sent = QLabel("Changes are sent to the keyboard as you make them.")
+        sent.setForegroundRole(QPalette.PlaceholderText)
+
         lay = QVBoxLayout(self)
-        lay.addWidget(box)
-        lay.addWidget(hint)
-        lay.addStretch()
+        lay.addLayout(form)
+        lay.addSpacing(6)
+        lay.addWidget(self.kb)
+        lay.addWidget(self.hint)
+        lay.addStretch(1)
+        lay.addWidget(sent)
 
         self.effect.currentIndexChanged.connect(self._changed)
         self.bright.valueChanged.connect(self._changed)
         self.speed.valueChanged.connect(self._changed)
         self.rainbow.toggled.connect(self._changed)
         self.colour.changed.connect(lambda _: (self.rainbow.setChecked(False), self._changed()))
+        self.swatches.picked.connect(lambda c: (self.colour.set_color(c), self.rainbow.setChecked(False),
+                                                self._changed()))
+        self.brush_swatches.picked.connect(self.brush.set_color)
+        self.kb.keyClicked.connect(self._paint)
+        fill.clicked.connect(self._fill)
+        clear.clicked.connect(self._clear)
+        self.reload_paint()
+        self.loading = True                       # selecting the initial effect must not write
+        self.effect.setCurrentIndex(self.effect.findData(1))
+        self.loading = False
         self._sync_enabled()
 
     @staticmethod
@@ -317,34 +628,100 @@ class LightingTab(QWidget):
         h.addWidget(label)
         return w
 
+    # --- custom painting
+    def reload_paint(self):
+        names = {v: k for k, v in core.KEYS.items()}
+        cols = core.load_state()["keycolors"]
+        self.paint = {names[int(i)]: QColor("#" + c) for i, c in cols.items() if int(i) in names and c != "000000"}
+        self._show_keyboard()
+
+    def paint_colours(self):
+        return {core.KEYS[n]: c.name()[1:] for n, c in self.paint.items()}
+
+    def _edited(self):
+        self._show_keyboard()
+        if not self.loading:
+            self.timer.start(600)    # a drag across keys becomes one write
+
+    def _paint(self, key, button):
+        if self.effect.currentData() != 21 or key == "knob":
+            return
+        if button == Qt.RightButton:
+            if self.paint.pop(key, None) is None:
+                return
+        else:
+            if self.paint.get(key) == self.brush.color:
+                return
+            self.paint[key] = QColor(self.brush.color)
+        self._edited()
+
+    def _fill(self):
+        self.paint = {n: QColor(self.brush.color) for n, *_ in LAYOUT if n != "knob"}
+        self._edited()
+
+    def _clear(self):
+        self.paint = {}
+        self._edited()
+
+    def _show_keyboard(self):
+        eff = self.effect.currentData()
+        custom = eff == 21
+        self.kb.paint_mode = custom
+        self.kb.setCursor(Qt.CrossCursor if custom else Qt.ArrowCursor)
+        if custom:
+            names = {v: k for k, v in core.KEYS.items()}
+            over = {names[i]: QColor("#" + c) for i, c in self.overlay().items() if i in names}
+            self.kb.colors = {**self.paint, **{n: c for n, c in over.items() if c != QColor("#000000")}}
+            for n, c in over.items():
+                if c == QColor("#000000"):
+                    self.kb.colors.pop(n, None)
+            self.kb.badges = ({n: ("batt", False) for n in over}
+                              if len(over) == 1 else {})   # label the single indicator key only
+        else:
+            self.kb.colors = preview_colours(eff, self.colour.color, self.rainbow.isChecked())
+            self.kb.badges = {}
+        self.kb.update()
+
+    # --- controls
     def _sync_enabled(self):
         eff = self.effect.currentData()
-        self.bright.setEnabled(eff != 0)
-        self.speed.setEnabled(eff in HAS_SPEED)
-        self.colour.setEnabled(eff in HAS_COLOUR and not self.rainbow.isChecked())
-        self.rainbow.setEnabled(eff in HAS_COLOUR)
+        # rows: effect, brightness, speed, colour, brush
+        for row, show in enumerate((True, eff != 0, eff in HAS_SPEED, eff in HAS_COLOUR, eff == 21)):
+            self.form.setRowVisible(row, show)
+        self.colour.setEnabled(not self.rainbow.isChecked())
+        self.swatches.setEnabled(not self.rainbow.isChecked())
         self.bright_lbl.setText(f"{self.bright.value()}/9")
         self.speed_lbl.setText(f"{self.speed.value()}/4")
+        self.hint.setText("Left-click or drag to paint · right-click to turn a key off" if eff == 21 else
+                          "All lights are off." if eff == 0 else
+                          "Preview" if eff in HAS_COLOUR else "Preview — this effect uses its own colours")
+        self._show_keyboard()
 
     def _changed(self, *_):
         self._sync_enabled()
         if not self.loading:
-            self.timer.start()
+            self.timer.start(250)
 
     def load(self, s):
         self.loading = True
         i = self.effect.findData(s["effect"])
         if i >= 0:
             self.effect.setCurrentIndex(i)
-        self.bright.setValue(s["brightness"])
-        self.speed.setValue(s["speed"])
+        self.bright.setValue(min(9, s["brightness"]))
+        self.speed.setValue(min(4, s["speed"]))
         self.rainbow.setChecked(s["rainbow"])
         if s["color"]:
             self.colour.set_color("#" + s["color"])
         self.loading = False
         self._sync_enabled()
 
-    def apply(self):
+    def snapshot(self):
+        return {"effect": self.effect.currentData(), "brightness": self.bright.value(), "speed": self.speed.value(),
+                "rainbow": self.rainbow.isChecked(), "color": self.colour.color.name()[1:]}
+
+    def apply(self, user=True):
+        if user:
+            self.user_changed()
         eff = self.effect.currentData()
         kw = dict(brightness=self.bright.value() if eff else None,
                   speed=self.speed.value() if eff in HAS_SPEED else None)
@@ -353,81 +730,25 @@ class LightingTab(QWidget):
                 kw["rainbow"] = True
             else:
                 kw["color"] = self.colour.color.name()[1:]
-        self.dev.run(lambda: core.apply_light(eff, **kw))
+        self.gen += 1
+        gen = self.gen
+        cols = self.paint_colours() if eff == 21 else None
+        over = self.overlay() if eff == 21 else None
+
+        def job():
+            if gen != self.gen:      # a newer change is already queued: skip this one
+                return
+            if eff == 21:
+                core.apply_keycolors(cols, kw["brightness"], overlay=over)
+            else:
+                core.apply_light(eff, **kw)
+        self.dev.run(job)
 
     def set_effect(self, eff):
         self.effect.setCurrentIndex(self.effect.findData(eff))
 
     def set_brightness(self, b):
         self.bright.setValue(b)
-
-
-class PerKeyTab(QWidget):
-    applied = Signal()
-
-    def __init__(self, dev):
-        super().__init__()
-        self.dev = dev
-        self.kb = KeyboardView(paint_mode=True)
-        self.brush = ColorButton("#00aaff")
-        self.bright = QSpinBox(minimum=0, maximum=9, value=9)
-        fill = QPushButton("Fill all")
-        clear = QPushButton("Clear")
-        apply = QPushButton("Apply to keyboard")
-        apply.setDefault(True)
-
-        bar = QHBoxLayout()
-        bar.addWidget(QLabel("Brush"))
-        bar.addWidget(self.brush)
-        bar.addWidget(fill)
-        bar.addWidget(clear)
-        bar.addSpacing(16)
-        bar.addWidget(QLabel("Brightness"))
-        bar.addWidget(self.bright)
-        bar.addStretch()
-        bar.addWidget(apply)
-        hint = QLabel("Left-click or drag to paint · right-click to turn a key off · "
-                      "Apply switches the keyboard to the Custom effect.")
-        hint.setForegroundRole(QPalette.PlaceholderText)
-        lay = QVBoxLayout(self)
-        lay.addLayout(bar)
-        lay.addWidget(self.kb, 1)
-        lay.addWidget(hint)
-
-        self.kb.keyClicked.connect(self._paint)
-        fill.clicked.connect(self._fill)
-        clear.clicked.connect(self._clear)
-        apply.clicked.connect(self.apply)
-        self.reload()
-
-    def reload(self):
-        names = {v: k for k, v in core.KEYS.items()}
-        cols = core.load_state()["keycolors"]
-        self.kb.colors = {names[int(i)]: QColor("#" + c) for i, c in cols.items()
-                          if int(i) in names and c != "000000"}
-        self.kb.update()
-
-    def _paint(self, key, button):
-        if key == "knob":
-            return
-        if button == Qt.RightButton:
-            self.kb.colors.pop(key, None)
-        else:
-            self.kb.colors[key] = QColor(self.brush.color)
-        self.kb.update()
-
-    def _fill(self):
-        self.kb.colors = {n: QColor(self.brush.color) for n, *_ in LAYOUT if n != "knob"}
-        self.kb.update()
-
-    def _clear(self):
-        self.kb.colors = {}
-        self.kb.update()
-
-    def apply(self):
-        cols = {core.KEYS[n]: c.name()[1:] for n, c in self.kb.colors.items()}
-        b = self.bright.value()
-        self.dev.run(lambda: core.apply_keycolors(cols, b), lambda _: self.applied.emit())
 
 
 # ---------------------------------------------------------------- key picker
@@ -661,7 +982,7 @@ class KeysTab(QWidget):
         self.layer_box.addItems(LAYER_TITLES)
         self.layer_hint = QLabel()
         self.layer_hint.setForegroundRole(QPalette.PlaceholderText)
-        self.title = QLabel("Click a key to change what it does.")
+        self.title = QLabel("Click a key above")
         f = self.title.font()
         f.setBold(True)
         self.title.setFont(f)
@@ -694,34 +1015,40 @@ class KeysTab(QWidget):
         top.addWidget(self.layer_hint, 1)
 
         editor = QGroupBox()
-        g = QFormLayout(editor)
-        g.addRow(self.title)
-        g.addRow(self.mode_default)
-        r = QHBoxLayout()
+        g = QVBoxLayout(editor)
+        r = QHBoxLayout()                       # key name · Default · Remap to
+        self.title.setMinimumWidth(110)
+        r.addWidget(self.title)
+        r.addWidget(self.mode_default)
+        r.addSpacing(12)
         r.addWidget(self.mode_remap)
         r.addWidget(self.target, 1)
-        g.addRow(r)
-        m = QHBoxLayout()
+        g.addLayout(r)
+        m = QHBoxLayout()                       # Macro
         m.addWidget(self.mode_macro)
         m.addWidget(self.macro_kind)
         m.addWidget(self.macro_text, 1)
         m.addWidget(QLabel("delay"))
         m.addWidget(self.delay)
-        g.addRow(m)
+        g.addLayout(m)
         b = QHBoxLayout()
         b.addWidget(self.usage, 1)
         b.addWidget(reset)
         b.addWidget(self.apply_btn)
-        g.addRow(b)
+        g.addLayout(b)
 
         self.summary = QListWidget()
-        self.summary.setMaximumHeight(90)
+        changed = QGroupBox("Changed keys (all layers)")
+        cl = QVBoxLayout(changed)
+        cl.setContentsMargins(6, 6, 6, 6)
+        cl.addWidget(self.summary)
+        bottom = QHBoxLayout()                  # editor and the list side by side
+        bottom.addWidget(editor, 3)
+        bottom.addWidget(changed, 2)
         lay = QVBoxLayout(self)
         lay.addLayout(top)
-        lay.addWidget(self.kb, 1)
-        lay.addWidget(editor)
-        lay.addWidget(QLabel("Changed keys (all layers)"))
-        lay.addWidget(self.summary)
+        lay.addWidget(self.kb, 1)               # full width; takes the spare height
+        lay.addLayout(bottom)
 
         self.layer_box.currentIndexChanged.connect(self.set_layer)
         self.kb.keyClicked.connect(lambda k, _: self.select(k))
@@ -798,6 +1125,8 @@ class KeysTab(QWidget):
         if mkey in st["macros"]:
             mac = st["macros"][mkey]
             self.mode_macro.setChecked(True)
+            if isinstance(mac, dict) and mac.get("events"):
+                self.delay.setValue(int(mac["events"][0][3]))
             desc = mac if isinstance(mac, str) else mac.get("desc", "")
             if desc.startswith("keys: "):
                 self.macro_kind.setCurrentIndex(1)
@@ -874,6 +1203,151 @@ class KeysTab(QWidget):
                                                      if self.kb.selected else None))
 
 
+class SettingsTab(QWidget):
+    changed = Signal(dict)
+    simulate = Signal(object)    # dict(level, charging) while testing, None when stopped
+
+    def __init__(self, settings):
+        super().__init__()
+        self.s = settings
+        st = settings
+
+        self.icon_style = QComboBox()
+        self.icon_style.addItem("Keyboard with battery level", "battery")
+        self.icon_style.addItem("Keyboard only (red badge when the battery is low)", "keyboard")
+        self.icon_style.setCurrentIndex(self.icon_style.findData(st["tray_icon"]))
+
+        self.notify_low = QCheckBox("Warn when the battery is low")
+        self.notify_low.setChecked(st["notify_low"])
+        self.low = QSpinBox(minimum=5, maximum=50, suffix=" %", value=st["low_level"])
+        self.critical = QSpinBox(minimum=1, maximum=30, suffix=" %", value=st["critical_level"])
+        self.notify_full = QCheckBox("Tell me when it's fully charged")
+        self.notify_full.setChecked(st["notify_full"])
+
+        self.autostart = QCheckBox("Start OpenAula when I log in")
+        self.autostart.setChecked(autostart_enabled())
+        self.start_hidden = QCheckBox("Start in the tray, without opening the window")
+        self.start_hidden.setChecked(st["start_hidden"])
+        self.close_to_tray = QCheckBox("Closing the window keeps OpenAula running in the tray")
+        self.close_to_tray.setChecked(st["close_to_tray"])
+
+        tray = QGroupBox("Tray")
+        f = QFormLayout(tray)
+        f.addRow("Tray icon", self.icon_style)
+        f.addRow(self.close_to_tray)
+        bat = QGroupBox("Battery notifications (2.4 GHz)")
+        f = QFormLayout(bat)
+        f.addRow(self.notify_low)
+        f.addRow("Low warning at", self.low)
+        f.addRow("Critical warning at", self.critical)
+        f.addRow(self.notify_full)
+        note = QLabel("The keyboard reports its battery only when something changes (plugging in, unplugging, "
+                      "waking up), so the level shown is the last one it sent.")
+        note.setWordWrap(True)
+        note.setForegroundRole(QPalette.PlaceholderText)
+        f.addRow(note)
+        self.indicator = QComboBox()
+        self.indicator.addItem("Off", "off")
+        self.indicator.addItem("One key", "key")
+        self.indicator.addItem("Number row gauge (1–0 = 10–100 %)", "gauge")
+        self.indicator.setCurrentIndex(max(0, self.indicator.findData(st["kb_indicator"])))
+        self.indicator_key = QComboBox()
+        for name in sorted((k for k in core.KEYS if k not in ("knob",)), key=lambda k: (len(k) > 1, k)):
+            self.indicator_key.addItem(key_label(name) + ("" if len(name) == 1 else f"  ({name})"), name)
+        self.indicator_key.setCurrentIndex(max(0, self.indicator_key.findData(st["kb_indicator_key"])))
+        self.low_alert = QCheckBox("At the critical level, make the keyboard breathe red "
+                                   "(your lighting comes back when you plug in)")
+        self.low_alert.setChecked(st["low_alert"])
+        onkb = QGroupBox("Battery on the keyboard")
+        self.onkb_form = f = QFormLayout(onkb)
+        f.addRow("Show the level", self.indicator)
+        f.addRow("Key", self.indicator_key)
+        f.addRow(self.low_alert)
+        note2 = QLabel("The level is drawn over your painting with the Custom (per-key) effect: green, orange or red. "
+                       "It updates whenever the keyboard reports its battery.")
+        note2.setWordWrap(True)
+        note2.setForegroundRole(QPalette.PlaceholderText)
+        f.addRow(note2)
+        # test mode: pretend the keyboard reported a level
+        self.sim_on = QCheckBox("Test with a simulated level")
+        self.sim_level = QSlider(Qt.Horizontal, minimum=0, maximum=100, value=50)
+        self.sim_lbl = QLabel("50 %")
+        self.sim_lbl.setMinimumWidth(44)
+        self.sim_charging = QCheckBox("Charging")
+        self.sim_level.setEnabled(False)
+        self.sim_charging.setEnabled(False)
+        srow = QHBoxLayout()
+        srow.addWidget(self.sim_on)
+        srow.addWidget(self.sim_level, 1)
+        srow.addWidget(self.sim_lbl)
+        srow.addWidget(self.sim_charging)
+        f.addRow(srow)
+        self.sim_timer = QTimer(self, singleShot=True, interval=300, timeout=self._emit_sim)
+        self.sim_on.toggled.connect(self._sim_changed)
+        self.sim_level.valueChanged.connect(self._sim_changed)
+        self.sim_charging.toggled.connect(self._sim_changed)
+        start = QGroupBox("Startup")
+        f = QFormLayout(start)
+        f.addRow(self.autostart)
+        f.addRow(self.start_hidden)
+
+        lay = QVBoxLayout(self)
+        for w in (tray, bat, onkb, start):
+            lay.addWidget(w)
+        lay.addStretch()
+
+        self.icon_style.currentIndexChanged.connect(self._save)
+        self.indicator.currentIndexChanged.connect(self._save)
+        self.indicator_key.currentIndexChanged.connect(self._save)
+        self.low_alert.toggled.connect(self._save)
+        for w in (self.notify_low, self.notify_full, self.close_to_tray, self.start_hidden, self.autostart):
+            w.toggled.connect(self._save)
+        for w in (self.low, self.critical):
+            w.valueChanged.connect(self._save)
+        self._sync()
+
+    def _sim_changed(self, *_):
+        on = self.sim_on.isChecked()
+        self.sim_level.setEnabled(on)
+        self.sim_charging.setEnabled(on)
+        self.sim_lbl.setText(f"{self.sim_level.value()} %")
+        if on:
+            self.sim_timer.start()          # dragging the slider becomes one update
+        else:
+            self.sim_timer.stop()
+            self.simulate.emit(None)
+
+    def _emit_sim(self):
+        if self.sim_on.isChecked():
+            self.simulate.emit({"level": self.sim_level.value(), "charging": self.sim_charging.isChecked()})
+
+    def _sync(self):
+        self.low.setEnabled(self.notify_low.isChecked())
+        self.critical.setEnabled(self.notify_low.isChecked())
+        self.start_hidden.setEnabled(self.autostart.isChecked())
+        self.onkb_form.setRowVisible(1, self.indicator.currentData() == "key")   # "Key" row
+
+    def _save(self, *_):
+        self._sync()
+        st = self.s
+        st["tray_icon"] = self.icon_style.currentData()
+        st["notify_low"] = self.notify_low.isChecked()
+        st["low_level"] = self.low.value()
+        st["critical_level"] = min(self.critical.value(), self.low.value())
+        st["notify_full"] = self.notify_full.isChecked()
+        st["close_to_tray"] = self.close_to_tray.isChecked()
+        st["start_hidden"] = self.start_hidden.isChecked()
+        st["kb_indicator"] = self.indicator.currentData()
+        st["kb_indicator_key"] = self.indicator_key.currentData()
+        st["low_alert"] = self.low_alert.isChecked()
+        save_settings(st)
+        try:
+            set_autostart(self.autostart.isChecked(), st["start_hidden"])
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Couldn't change autostart: {e}")
+        self.changed.emit(st)
+
+
 # ---------------------------------------------------------------- main window + tray
 def app_icon():
     icon = QIcon.fromTheme("input-keyboard")
@@ -896,43 +1370,75 @@ def app_icon():
     return QIcon(pm)
 
 
+def tray_icon(b, style="battery"):
+    """Tray icon: a keyboard with a battery-level bar, or the plain keyboard icon (red badge when low)."""
+    if style == "battery":
+        return QIcon(keyboard_battery_pixmap(b, 64))
+    base = app_icon()
+    if not b or b["level"] > 20 or b["charging"]:
+        return base
+    pm = base.pixmap(64, 64)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor("white"), 2))
+    p.setBrush(QColor("#2b2d31"))
+    p.drawRoundedRect(QRectF(30, 40, 30, 18), 3, 3)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#da4453"))
+    p.drawRect(QRectF(33, 43, max(3, 24 * b["level"] / 100), 12))
+    p.end()
+    return QIcon(pm)
+
+
 class MainWindow(QMainWindow):
-    def __init__(self, dev, tray_available):
+    def __init__(self, dev, tray_available, settings):
         super().__init__()
         self.dev = dev
+        self.settings = settings
         self.tray_available = tray_available
         self.quitting = False
-        self.setWindowTitle(f"{APP_NAME} — AULA F75")
+        self.setWindowTitle("AULA F75")   # the desktop adds " — OpenAula" (application display name)
         self.setWindowIcon(app_icon())
-        self.resize(900, 560)
+        self.resize(920, 680)            # first launch; afterwards the last size is restored
+        if settings.get("geometry"):
+            self.restoreGeometry(QByteArray.fromBase64(settings["geometry"].encode()))
 
         self.status_lbl = QLabel()
         self.lighting = LightingTab(dev)
-        self.perkey = PerKeyTab(dev)
         self.keys = KeysTab(dev)
-        tabs = QTabWidget()
+        self.settings_tab = SettingsTab(settings)
+        self.tabs = tabs = QTabWidget()
         tabs.addTab(self.lighting, "Lighting")
-        tabs.addTab(self.perkey, "Per-key colours")
         tabs.addTab(self.keys, "Keys && macros")
-        self.perkey.applied.connect(lambda: self.lighting.load({**self._last_status, "effect": 21})
-                                    if self._last_status else None)
+        tabs.addTab(self.settings_tab, "Settings")
 
         head = QHBoxLayout()
         head.addWidget(self.status_lbl, 1)
+        self.battery_icon = QLabel()
+        self.battery_lbl = QLabel()
+        head.addWidget(self.battery_icon)
+        head.addWidget(self.battery_lbl)
+        head.addSpacing(8)
         refresh = QPushButton("Reconnect")
         refresh.clicked.connect(self.refresh)
         head.addWidget(refresh)
-        stack = QStackedWidget()
-        stack.addWidget(tabs)
         central = QWidget()
         v = QVBoxLayout(central)
         v.addLayout(head)
-        v.addWidget(stack, 1)
+        v.addWidget(tabs, 1)
         self.setCentralWidget(central)
 
         self._last_status = None
+        # hot-plug: re-read the keyboard when the cable or receiver appears / disappears
+        self._present = self._presence()
+        self.plug_timer = QTimer(self, interval=3000, timeout=self._check_plug)
+        self.plug_timer.start()
         dev.error.connect(self.on_error)
         dev.busy.connect(lambda b: self.statusBar().showMessage("Talking to keyboard…" if b else "", 0))
+        self.test_lbl = QLabel()
+        self.test_lbl.setStyleSheet("color: #f67400; font-weight: bold;")
+        self.statusBar().addPermanentWidget(self.test_lbl)
+        self.test_lbl.hide()
         self.refresh()
 
     def refresh(self):
@@ -949,6 +1455,21 @@ class MainWindow(QMainWindow):
         self.status_lbl.setStyleSheet("")
         self.dev.run(lambda: (core.device_info(), core.get_status()), got)
 
+    @staticmethod
+    def _presence():
+        return core.Keyboard.find(), core.receiver_path()
+
+    def _check_plug(self):
+        now = self._presence()
+        if now == self._present:
+            return
+        self._present = now
+        if now == (None, None):
+            self.status_lbl.setText("● Keyboard not connected — plug in the cable or the 2.4 GHz receiver")
+            self.status_lbl.setStyleSheet("color: #da4453;")
+        else:
+            self.refresh()
+
     def window_status_changed(self, s):
         pass  # replaced by App to keep the tray in sync
 
@@ -957,8 +1478,20 @@ class MainWindow(QMainWindow):
         self.status_lbl.setStyleSheet("color: #da4453;")
         self.statusBar().showMessage(msg, 8000)
 
+    def save_geometry(self):
+        self.settings["geometry"] = bytes(self.saveGeometry().toBase64()).decode()
+        try:
+            save_settings(self.settings)
+        except OSError:
+            pass
+
+    def hideEvent(self, e):
+        self.save_geometry()             # also covers hiding to the tray
+        super().hideEvent(e)
+
     def closeEvent(self, e):
-        if self.tray_available and not self.quitting:
+        self.save_geometry()
+        if self.tray_available and self.settings["close_to_tray"] and not self.quitting:
             e.ignore()
             self.hide()
         else:
@@ -980,15 +1513,150 @@ class App:
         self.qt.setDesktopFileName("openaula")
         self.qt.setWindowIcon(app_icon())
         self.dev = Device()
+        self.settings = load_settings()
         tray_ok = QSystemTrayIcon.isSystemTrayAvailable()
-        self.qt.setQuitOnLastWindowClosed(not tray_ok)
-        self.win = MainWindow(self.dev, tray_ok)
+        self.tray_ok = tray_ok
+        self.qt.setQuitOnLastWindowClosed(not (tray_ok and self.settings["close_to_tray"]))
+        self.win = MainWindow(self.dev, tray_ok, self.settings)
+        self.win.settings_tab.changed.connect(self.on_settings)
+        lt = self.win.lighting
+        lt.overlay = lambda: battery_overlay(self.settings, self.battery)
+        lt.user_changed = self.on_user_lighting
+        self._last_overlay = battery_overlay(self.settings, core.load_battery())   # what the keyboard shows now
         self.win.window_status_changed = self.sync_tray
         self.tray = None
         if tray_ok:
             self.build_tray()
+        self.battery = core.load_battery()
+        self.warned_level = 101
+        self.full_notified = bool(self.battery and self.battery["charging"] and self.battery["level"] >= 100)
+        self.bat_watch = BatteryWatcher()
+        self.bat_watch.battery.connect(self.on_real_battery)
+        self.simulating = False
+        self.win.settings_tab.simulate.connect(self.on_simulate)
+        self.bat_watch.start()
+        self.bat_timer = QTimer(interval=60_000, timeout=self.show_battery)  # refresh "x min ago"
+        self.bat_timer.start()
+        self.show_battery()
         if not (start_hidden and tray_ok):
             self.win.show()
+
+    def on_real_battery(self, b):
+        if self.simulating:
+            return              # saved to battery.json by the watcher; shown again when the test ends
+        self.on_battery(b)
+
+    def on_simulate(self, sim):
+        """Test mode from Settings: behave as if the keyboard reported this level."""
+        if sim is None:
+            if not self.simulating:
+                return
+            self.simulating = False
+            real = core.load_battery()
+            if real:
+                self.on_battery(real)
+            else:
+                self.battery = None
+                self.show_battery()
+                if self.settings.get("alert_restore"):
+                    self.end_alert()
+                self.update_indicator()
+            self.win.test_lbl.hide()
+            self.win.statusBar().showMessage("Battery test ended — showing the real level again", 5000)
+            return
+        self.simulating = True
+        self.on_battery({**sim, "time": time.time()})
+        self.win.test_lbl.setText(f"  🧪 Battery test: pretending {sim['level']}%"
+                                  f"{' (charging)' if sim['charging'] else ''}  ")
+        self.win.test_lbl.show()
+
+    def on_settings(self, st):
+        self.qt.setQuitOnLastWindowClosed(not (self.tray_ok and st["close_to_tray"]))
+        self.show_battery()
+        if not st["low_alert"] and st.get("alert_restore"):
+            self.end_alert()
+        self.update_indicator(force=True)
+
+    # ---- battery shown on the keyboard
+    def update_indicator(self, force=False):
+        """Re-send the Custom painting when the battery overlay changed (Custom effect only)."""
+        lt = self.win.lighting
+        lt._show_keyboard()
+        over = battery_overlay(self.settings, self.battery)
+        if over == self._last_overlay and not force:
+            return
+        self._last_overlay = over
+        if lt.effect.currentData() == 21 and not self.settings.get("alert_restore"):
+            lt.apply(user=False)
+
+    def on_user_lighting(self):
+        # you changed the lighting during an alert: keep your choice, don't restore later
+        if self.settings.get("alert_restore"):
+            self.settings["alert_restore"] = None
+            save_settings(self.settings)
+
+    def start_alert(self):
+        lt = self.win.lighting
+        self.settings["alert_restore"] = lt.snapshot()
+        save_settings(self.settings)
+        lt.load(ALERT_LIGHT)
+        lt.apply(user=False)
+
+    def end_alert(self):
+        snap = self.settings.get("alert_restore")
+        self.settings["alert_restore"] = None
+        save_settings(self.settings)
+        if snap:
+            lt = self.win.lighting
+            lt.load(snap)
+            self._last_overlay = battery_overlay(self.settings, self.battery)   # this apply already includes it
+            lt.apply(user=False)
+
+    def check_alert(self, b):
+        st = self.settings
+        low = not b["charging"] and b["level"] <= st["critical_level"]
+        if st["low_alert"] and low and not st.get("alert_restore"):
+            self.start_alert()
+        elif st.get("alert_restore") and not low:
+            self.end_alert()
+
+    def notify(self, text, icon=QSystemTrayIcon.Information):
+        if self.tray:
+            self.tray.showMessage(APP_NAME, text, icon, 10_000)
+
+    def on_battery(self, b):
+        self.battery = b
+        self.show_battery()
+        st = self.settings
+        # one notification each time the level drops to the low / critical level while not charging
+        if st["notify_low"] and not b["charging"]:
+            for limit, word in ((st["critical_level"], "critically low"), (st["low_level"], "low")):
+                if b["level"] <= limit < self.warned_level:
+                    self.notify(f"AULA F75 battery is {word}: {b['level']}%. Time to plug it in.",
+                                QSystemTrayIcon.Critical if word.startswith("crit") else QSystemTrayIcon.Warning)
+                    self.warned_level = limit
+                    break
+        if b["charging"] or b["level"] > st["low_level"]:
+            self.warned_level = 101
+        self.check_alert(b)
+        self.update_indicator()
+        # fully charged, once per charge
+        if b["charging"] and b["level"] >= 100:
+            if st["notify_full"] and not self.full_notified:
+                self.notify("AULA F75 is fully charged.")
+            self.full_notified = True
+        elif not b["charging"]:
+            self.full_notified = False
+
+    def show_battery(self):
+        b = self.battery
+        self.win.battery_lbl.setText(battery_text(b, long=True))
+        self.win.battery_icon.setPixmap(battery_pixmap(b, 22, self.win.palette().windowText().color()))
+        if self.tray:
+            self.bat_action.setText(battery_text(b, long=True))
+            self.bat_action.setIcon(QIcon(battery_pixmap(b, 32)))
+            self.tray.setToolTip(f"{APP_NAME} — AULA F75" + (f"\n{battery_text(b)}" if b else ""))
+            self.tray.setIcon(tray_icon(b, self.settings["tray_icon"]))
 
     def _hand_off(self, start_hidden):
         """If another instance runs, ask it to show its window and return True; else become the server."""
@@ -1023,6 +1691,9 @@ class App:
         self.tray = QSystemTrayIcon(app_icon())
         self.tray.setToolTip(f"{APP_NAME} — AULA F75")
         menu = QMenu()
+        self.bat_action = menu.addAction("Battery: waiting for the keyboard to report")
+        self.bat_action.setEnabled(False)
+        menu.addSeparator()
         menu.addAction("Open OpenAula", self.show_window)
         menu.addSeparator()
 
@@ -1048,6 +1719,7 @@ class App:
 
         menu.addAction("Lights off", lambda: self.win.lighting.set_effect(0))
         menu.addSeparator()
+        menu.addAction("Settings…", lambda: (self.show_window(), self.win.tabs.setCurrentWidget(self.win.settings_tab)))
         menu.addAction("About OpenAula", lambda: QMessageBox.about(self.win, APP_NAME, ABOUT))
         menu.addAction("Quit", self.quit)
         self.tray.setContextMenu(menu)
@@ -1084,6 +1756,12 @@ class App:
         self.win.activateWindow()
 
     def quit(self):
+        if self.simulating:
+            self.on_simulate(None)       # put the real lighting back before leaving
+            self.dev.pool.waitForDone(5000)
+        if self.win.isVisible():
+            self.win.save_geometry()
+        self.bat_watch.stop()
         self.win.quitting = True
         self.dev.pool.waitForDone(3000)
         self.qt.quit()

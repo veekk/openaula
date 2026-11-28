@@ -6,7 +6,7 @@ Lighting effects, per-key RGB, key remapping, Fn/Fn2 layers and macros. No Wine 
 > OpenAula is a community project. It is not affiliated with or endorsed by AULA.
 > The protocol was reverse-engineered by watching the vendor's Windows app talk to the keyboard.
 
-![Per-key colours: paint any key on a drawn F75 layout](docs/screenshots/per-key-colours.png)
+![Custom effect: paint any key on a drawn F75 layout (the number row shows the battery gauge)](docs/screenshots/per-key-colours.png)
 
 ---
 
@@ -18,7 +18,9 @@ Lighting effects, per-key RGB, key remapping, Fn/Fn2 layers and macros. No Wine 
 - **Key remapping:** remap to any key, a shortcut such as Ctrl+Shift+T, a modifier, a media key, Fn or Fn2, or *Disabled*.
 - **Fn and Fn2 layers:** see what every key does while Fn is held and change it. The Fn key itself can be remapped too.
 - **Macros:** text (`git status⏎`) or key sequences (`ctrl+a ctrl+c`), with a delay per event, on any layer.
-- **GUI and tray:** a Qt app with a key picker (grid or "press a key") and a tray menu for quick effect and brightness changes. It runs as a single instance.
+- **Battery level:** the tray icon is a keyboard with a battery bar that shows the level, from green to red (⚡ while charging). The level also appears in the window and in `openaula status`. Low, critical and fully-charged notifications are configurable.
+- **Battery on the keyboard:** optionally show the level on the keys while using the Custom effect, as one key coloured from green (full) through yellow to red (empty), or a gauge on the number row that fills from red (1) to green (0). An optional alert makes the keyboard breathe red at the critical level and brings your lighting back when you plug in. A test slider in Settings lets you simulate any level (and charging) to see how the tray, notifications and keyboard react.
+- **GUI and tray:** a Qt app with colour presets, a key picker (grid or "press a key"), a Settings tab, and a tray menu for quick effect and brightness changes. It runs as a single instance and notices when you plug or unplug the keyboard.
 - **CLI:** every feature is also scriptable from the terminal (`openaula …`). The CLI is pure Python with no dependencies.
 
 ## Supported hardware
@@ -79,9 +81,9 @@ Start it from the app menu (**OpenAula**) or run `openaula-gui`. With `--tray`, 
 
 | Tab | What it does |
 |---|---|
-| **Lighting** | Effect, brightness, speed, colour or rainbow. Changes are sent as you make them. |
-| **Per-key colours** | Left-click or drag to paint, right-click to turn a key off. *Apply* switches to the Custom effect. |
+| **Lighting** | Pick an effect. Only the controls that effect uses are shown: brightness, speed, colour with one-click presets, or rainbow. A full-width keyboard below previews the effect. With **Custom (per-key)** it becomes the paint canvas: left-click or drag to paint, right-click to turn a key off. Changes are sent as you make them. |
 | **Keys & macros** | Pick a layer (Base / Fn / Fn2), click a key, then choose *Default*, *Remap to…* (key picker) or *Macro*. |
+| **Settings** | Tray icon (keyboard with battery level, or keyboard only), what closing the window does, battery notifications (low / critical levels, fully charged), the battery shown on the keyboard (one key or number-row gauge, red breathing alert), and starting at login. |
 
 <table>
 <tr>
@@ -92,11 +94,16 @@ Start it from the app menu (**OpenAula**) or run `openaula-gui`. With `--tray`, 
 <td><img src="docs/screenshots/keys.png" alt="Keys and macros tab"><br><sub><b>Keys &amp; macros:</b> remaps and macros, changed keys labelled</sub></td>
 <td><img src="docs/screenshots/fn-layer.png" alt="Fn layer view"><br><sub><b>Fn layer:</b> what every key does while Fn is held</sub></td>
 </tr>
+<tr>
+<td><img src="docs/screenshots/settings.png" alt="Settings tab"><br><sub><b>Settings:</b> tray icon, notifications, battery on the keyboard, startup</sub></td>
+<td><img src="docs/screenshots/battery-icons.png" alt="Battery tray icon states"><br><sub><b>Tray icon:</b> charging, high, half, low, old reading, unknown</sub></td>
+</tr>
 </table>
 
-- Closing the window hides it to the tray. Use **Quit** in the tray menu to exit.
+- Closing the window hides it to the tray (you can change this in Settings). Use **Quit** in the tray menu to exit.
 - Launching the app again brings up the running window.
-- The tray menu has quick Effect and Brightness submenus and a *Lights off* entry.
+- The tray menu shows the battery level and has quick Effect and Brightness submenus, *Lights off* and *Settings…*.
+- GUI preferences are saved in `~/.config/openaula/settings.json`.
 
 ## CLI
 
@@ -231,7 +238,8 @@ The command numbers differ from the cable:
 | key map | `0x03` (page byte) | `0x01` (layer in the high nibble of the length byte) |
 | macros | `0x05` | `0x03` |
 
-The keyboard also sends status messages on its own (`13 0a …`).
+The keyboard also sends status messages on its own (`13 0a …`). `05 LL FF` is the battery: `LL` = percent, `FF & 0x10` = charging.
+It sends these when something changes (plugging in, waking up). There's no battery query: the vendor app's `GetPower` is a stub for the F75.
 
 Macro event (4 bytes): `[0x80 if key down | type<<4 | delay bits 19–16] [delay 15–8] [delay 7–0] [code]`,
 type 0 = key, 1 = modifier (`E0`–`E7`), 2 = mouse button; delay in ms.
@@ -243,7 +251,6 @@ The same index is used for the key map and for per-key colours.
 
 - Bluetooth mode.
 - Writing the Fn2 layer over 2.4 GHz (its layer marker is unverified). Use the cable for Fn2 changes.
-- Battery level over 2.4 GHz. The keyboard does report it (`13 0a … 05 64 01 00` = 100 %, charging), but OpenAula doesn't show it yet.
 - Effect direction setting; macro repeat modes; mouse moves and clicks inside macros; non-US macro layouts.
 - Names for some built-in Fn functions (shown as `SysNN` / `LtNN`).
 - Live per-key streaming (command `0x08`), for things like audio visualisers.
