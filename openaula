@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 OpenAula contributors
+# CLI entry point; the code lives in openaula.py next to this file.
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from openaula import main
+main()

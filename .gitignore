@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+
+# build output of capture/hidlog.c
+capture/*.so
+
+# raw HID logs from your own capture sessions (contain your settings/macros)
+capture/*.txt
+capture/*.log
+
+# disassembly of the proprietary vendor app — never commit
+re/

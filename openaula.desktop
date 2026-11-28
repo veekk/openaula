@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenAula
+GenericName=Keyboard Configurator
+Comment=Open-source lighting, key remap and macro configurator for the AULA F75 keyboard
+Exec=openaula-gui
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;HardwareSettings;Qt;
+Keywords=keyboard;rgb;macro;aula;f75;
+StartupWMClass=openaula
