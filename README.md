@@ -95,7 +95,7 @@ Start it from the app menu (**OpenAula**) or run `openaula-gui`. With `--tray`, 
 <td><img src="docs/screenshots/fn-layer.png" alt="Fn layer view"><br><sub><b>Fn layer:</b> what every key does while Fn is held</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/settings.png" alt="Settings tab"><br><sub><b>Settings:</b> tray icon, notifications, battery on the keyboard, startup</sub></td>
+<td><img src="docs/screenshots/settings.png" alt="Settings tab"><br><sub><b>Settings:</b> debounce, tap and sleep, tray icon, notifications, battery on the keyboard, factory reset</sub></td>
 <td><img src="docs/screenshots/battery-icons.png" alt="Battery tray icon states"><br><sub><b>Tray icon:</b> charging, high, half, low, old reading, unknown</sub></td>
 </tr>
 </table>
