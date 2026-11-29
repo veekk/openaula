@@ -1206,6 +1206,8 @@ class KeysTab(QWidget):
 class SettingsTab(QWidget):
     changed = Signal(dict)
     simulate = Signal(object)    # dict(level, charging) while testing, None when stopped
+    factory = Signal(bool)       # factory reset requested; True = also clear painting and macros
+    keyboard_changed = Signal(dict)   # debounce / tap / sleep edited (stored on the keyboard)
 
     def __init__(self, settings):
         super().__init__()
@@ -1230,6 +1232,45 @@ class SettingsTab(QWidget):
         self.start_hidden.setChecked(st["start_hidden"])
         self.close_to_tray = QCheckBox("Closing the window keeps OpenAula running in the tray")
         self.close_to_tray.setChecked(st["close_to_tray"])
+
+        # --- settings stored on the keyboard itself
+        self.kb_loading = False
+        self.debounce = QSpinBox(minimum=2, maximum=5, suffix=" stages")
+        self.tap_on = QCheckBox("On")
+        self.tap = QSlider(Qt.Horizontal, minimum=10, maximum=127, value=127)
+        self.tap_lbl = QLabel("127")
+        self.tap_lbl.setMinimumWidth(32)
+        self.sleep_on = QCheckBox("On")
+        self.sleep = QComboBox()
+        for m in core.SLEEP_MINUTES:
+            self.sleep.addItem(f"{m:g} min", m)
+        self.sleep.setCurrentIndex(self.sleep.findData(5))
+        trow = QHBoxLayout()
+        trow.addWidget(self.tap_on)
+        trow.addWidget(self.tap, 1)
+        trow.addWidget(self.tap_lbl)
+        srow2 = QHBoxLayout()
+        srow2.addWidget(self.sleep_on)
+        srow2.addWidget(self.sleep)
+        srow2.addStretch()
+        kbox = QGroupBox("Keyboard (saved on the keyboard)")
+        f = QFormLayout(kbox)
+        f.addRow("Debounce", self.debounce)
+        f.addRow("Tap", trow)
+        f.addRow("Sleep (2.4 GHz)", srow2)
+        knote = QLabel("Debounce: how long a key must settle before it counts — raise it if you get double letters, "
+                       "lower is snappier. Sleep: the keyboard sleeps after this much idle time on 2.4 GHz "
+                       "(off drains the battery faster).")
+        knote.setWordWrap(True)
+        knote.setForegroundRole(QPalette.PlaceholderText)
+        f.addRow(knote)
+        self.kb_box = kbox
+        kbox.setEnabled(False)            # until the keyboard has been read
+        self.kb_timer = QTimer(self, singleShot=True, interval=400, timeout=self._emit_keyboard)
+        for w in (self.debounce, self.tap, self.tap_on, self.sleep_on, self.sleep):
+            sig = (w.valueChanged if hasattr(w, "valueChanged") else
+                   w.toggled if isinstance(w, QCheckBox) else w.currentIndexChanged)
+            sig.connect(self._kb_edited)
 
         tray = QGroupBox("Tray")
         f = QFormLayout(tray)
@@ -1263,7 +1304,7 @@ class SettingsTab(QWidget):
         f.addRow("Show the level", self.indicator)
         f.addRow("Key", self.indicator_key)
         f.addRow(self.low_alert)
-        note2 = QLabel("The level is drawn over your painting with the Custom (per-key) effect: green, orange or red. "
+        note2 = QLabel("The level is drawn over your painting with the Custom (per-key) effect, from green (full) to red. "
                        "It updates whenever the keyboard reports its battery.")
         note2.setWordWrap(True)
         note2.setForegroundRole(QPalette.PlaceholderText)
@@ -1291,8 +1332,19 @@ class SettingsTab(QWidget):
         f.addRow(self.autostart)
         f.addRow(self.start_hidden)
 
+        reset = QGroupBox("Reset")
+        rl = QHBoxLayout(reset)
+        rnote = QLabel("Restore the keyboard's factory settings, lighting, effect colours and key map "
+                       "(like the vendor app's Reset).")
+        rnote.setWordWrap(True)
+        rnote.setForegroundRole(QPalette.PlaceholderText)
+        rbtn = QPushButton("Factory reset…")
+        rbtn.clicked.connect(self._ask_factory)
+        rl.addWidget(rnote, 1)
+        rl.addWidget(rbtn)
+
         lay = QVBoxLayout(self)
-        for w in (tray, bat, onkb, start):
+        for w in (kbox, tray, bat, onkb, start, reset):
             lay.addWidget(w)
         lay.addStretch()
 
@@ -1305,6 +1357,51 @@ class SettingsTab(QWidget):
         for w in (self.low, self.critical):
             w.valueChanged.connect(self._save)
         self._sync()
+
+    def load_keyboard(self, k):
+        """Show the debounce / tap / sleep values read from the keyboard."""
+        self.kb_loading = True
+        self.debounce.setValue(k["debounce"])
+        self.tap_on.setChecked(bool(k["tap"]))
+        if k["tap"]:
+            self.tap.setValue(k["tap"])
+        self.sleep_on.setChecked(bool(k["sleep"]))
+        if k["sleep"]:
+            i = self.sleep.findData(k["sleep"])
+            if i >= 0:
+                self.sleep.setCurrentIndex(i)
+        self.kb_loading = False
+        self.kb_box.setEnabled(True)
+        self._kb_sync()
+
+    def _kb_sync(self):
+        self.tap.setEnabled(self.tap_on.isChecked())
+        self.tap_lbl.setText(str(self.tap.value()) if self.tap_on.isChecked() else "off")
+        self.sleep.setEnabled(self.sleep_on.isChecked())
+
+    def _kb_edited(self, *_):
+        self._kb_sync()
+        if not self.kb_loading:
+            self.kb_timer.start()
+
+    def _emit_keyboard(self):
+        self.keyboard_changed.emit({"debounce": self.debounce.value(),
+                                    "tap": self.tap.value() if self.tap_on.isChecked() else 0,
+                                    "sleep": self.sleep.currentData() if self.sleep_on.isChecked() else 0})
+
+    def _ask_factory(self):
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(APP_NAME)
+        box.setText("Reset the keyboard to factory settings?")
+        box.setInformativeText("This restores the factory settings, lighting (effect: Neon stream), effect colours "
+                               "and key map on all layers. Your remaps and Fn-layer changes are removed.")
+        also = QCheckBox("Also clear my per-key painting and macros")
+        box.setCheckBox(also)
+        box.setStandardButtons(QMessageBox.Reset | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() == QMessageBox.Reset:
+            self.factory.emit(also.isChecked())
 
     def _sim_changed(self, *_):
         on = self.sim_on.isChecked()
@@ -1407,10 +1504,17 @@ class MainWindow(QMainWindow):
         self.lighting = LightingTab(dev)
         self.keys = KeysTab(dev)
         self.settings_tab = SettingsTab(settings)
+        self.settings_tab.factory.connect(self.factory_reset)
+        self.settings_tab.keyboard_changed.connect(self.apply_keyboard)
+        self.kb_gen = 0
         self.tabs = tabs = QTabWidget()
         tabs.addTab(self.lighting, "Lighting")
         tabs.addTab(self.keys, "Keys && macros")
-        tabs.addTab(self.settings_tab, "Settings")
+        self.settings_page = QScrollArea()          # the settings page is taller than small windows
+        self.settings_page.setWidgetResizable(True)
+        self.settings_page.setFrameShape(QScrollArea.NoFrame)
+        self.settings_page.setWidget(self.settings_tab)
+        tabs.addTab(self.settings_page, "Settings")
 
         head = QHBoxLayout()
         head.addWidget(self.status_lbl, 1)
@@ -1434,7 +1538,7 @@ class MainWindow(QMainWindow):
         self.plug_timer = QTimer(self, interval=3000, timeout=self._check_plug)
         self.plug_timer.start()
         dev.error.connect(self.on_error)
-        dev.busy.connect(lambda b: self.statusBar().showMessage("Talking to keyboard…" if b else "", 0))
+        dev.busy.connect(self._busy)
         self.test_lbl = QLabel()
         self.test_lbl.setStyleSheet("color: #f67400; font-weight: bold;")
         self.statusBar().addPermanentWidget(self.test_lbl)
@@ -1454,6 +1558,39 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText("Connecting…")
         self.status_lbl.setStyleSheet("")
         self.dev.run(lambda: (core.device_info(), core.get_status()), got)
+        self.dev.run(core.get_keyboard_settings, self.settings_tab.load_keyboard)
+
+    BUSY_TEXT = "Talking to keyboard…"
+
+    def _busy(self, busy):
+        bar = self.statusBar()
+        if busy:
+            if not bar.currentMessage():
+                bar.showMessage(self.BUSY_TEXT)
+        elif bar.currentMessage() == self.BUSY_TEXT:
+            bar.clearMessage()          # leave other messages (e.g. "Factory reset done") alone
+
+    def apply_keyboard(self, k):
+        self.kb_gen += 1
+        gen = self.kb_gen
+
+        def job():
+            if gen == self.kb_gen:        # newest change wins
+                core.set_keyboard_settings(**k)
+        self.dev.run(job, lambda _: self.statusBar().showMessage("Keyboard settings saved", 3000))
+
+    def factory_reset(self, clear_custom):
+        def done(_):
+            if self.settings.get("alert_restore"):          # an alert's saved lighting is stale now
+                self.settings["alert_restore"] = None
+                save_settings(self.settings)
+            self.lighting.reload_paint()
+            self.keys.refresh()
+            if self.keys.kb.selected:
+                self.keys.select(self.keys.kb.selected)
+            self.refresh()
+            self.statusBar().showMessage("Factory reset done — effect: Neon stream", 8000)
+        self.dev.run(lambda: core.factory_reset(clear_custom), done)
 
     @staticmethod
     def _presence():
@@ -1719,7 +1856,7 @@ class App:
 
         menu.addAction("Lights off", lambda: self.win.lighting.set_effect(0))
         menu.addSeparator()
-        menu.addAction("Settings…", lambda: (self.show_window(), self.win.tabs.setCurrentWidget(self.win.settings_tab)))
+        menu.addAction("Settings…", lambda: (self.show_window(), self.win.tabs.setCurrentWidget(self.win.settings_page)))
         menu.addAction("About OpenAula", lambda: QMessageBox.about(self.win, APP_NAME, ABOUT))
         menu.addAction("Quit", self.quit)
         self.tray.setContextMenu(menu)

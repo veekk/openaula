@@ -22,7 +22,7 @@ byte 56+2*effect = brightness (0-9), byte 57+2*effect = speed<<4 | colour slot (
 """
 import argparse, fcntl, glob, json, os, select, sys, tempfile, time
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 VID, PID = 0x258A, 0x010C
 RX_VID, RX_PID = 0x3554, 0xFA09   # 2.4 GHz receiver ("CX 2.4G Wireless Receiver")
@@ -618,6 +618,75 @@ GOOD_SETTINGS = bytes.fromhex("0003030100000404070001200100000000000100020100ff0
                               "000000000000000000000000000000000000000000000000")
 
 
+# Lighting part (bytes 56-127) of the factory config: brightness/speed per effect + 5A A5 trailer.
+# Taken from the first config the vendor app wrote, before any changes; matches its Reset for effects 1-18.
+FACTORY_LIGHTING = bytes.fromhex(
+    "ffff0947094709470947094709470947094709470947094709470947094709470947094709470947"
+    "0937074707470744074407440744074407440744040904040404040404045aa5")
+FACTORY_EFFECT = 11   # the vendor app's Reset selects "Neon stream"
+
+
+def factory_config():
+    cfg = bytearray(GOOD_SETTINGS + FACTORY_LIGHTING)
+    cfg[9], cfg[10] = 0, FACTORY_EFFECT
+    assert len(cfg) == 128 and cfg[126:] == b"\x5a\xa5"
+    return bytes(cfg)
+
+
+def factory_reset(clear_custom=False, dry_run=False):
+    """Factory settings, lighting, palette and key map (all layers), like the vendor app's Reset.
+    clear_custom also wipes the per-key painting and macros (the vendor Reset leaves those).
+    Writes a complete block instead of editing the current one, so it also fixes a corrupted keyboard."""
+    st = load_state()
+    st["remap"], st["layers"], st["palette"] = {}, {}, {}
+    if clear_custom:
+        st["keycolors"], st["macros"] = {}, {}
+    with Keyboard(dry_run) as kb:
+        kb.write(0x04, factory_config())
+        for i, page in enumerate(keymap_pages({**st, "macros": st["macros"]})):
+            kb.write(0x03, page, page=i)
+        if st["macros"]:
+            kb.write(0x05, macro_blob(st))
+        kb.write(0x0a, palette_payload(st))
+        if clear_custom:
+            kb.write(0x06, keycolor_payload(st))
+    if not dry_run:
+        save_state(st)
+
+
+# ---------------------------------------------------------------- keyboard settings (in the 128-byte config block)
+# Confirmed by capturing the vendor app over the cable: one byte each.
+CFG_DEBOUNCE, CFG_TAP, CFG_SLEEP = 3, 22, 24
+SLEEP_MINUTES = [1, 1.5, 2, 3, 4, 5, 10, 15, 20]     # the vendor app's choices; stored as minutes x 2
+
+
+def get_keyboard_settings():
+    """-> dict(debounce=2..5, tap=0 (off) or 10..127, sleep=0 (off) or minutes)"""
+    with Keyboard() as kb:
+        cfg = kb.read_config()
+    return {"debounce": cfg[CFG_DEBOUNCE] + 1, "tap": cfg[CFG_TAP],
+            "sleep": cfg[CFG_SLEEP] / 2 if cfg[CFG_SLEEP] else 0}
+
+
+def set_keyboard_settings(debounce=None, tap=None, sleep=None, dry_run=False):
+    """debounce: 2-5 stages; tap: 0 = off or 10-127 sensitivity; sleep: 0 = off or minutes (SLEEP_MINUTES)."""
+    if debounce is not None and not 2 <= debounce <= 5:
+        die("debounce is 2-5 stages")
+    if tap is not None and not (tap == 0 or 10 <= tap <= 127):
+        die("tap is off (0) or a sensitivity of 10-127")
+    if sleep is not None and sleep != 0 and sleep not in SLEEP_MINUTES:
+        die("sleep is off or one of: " + ", ".join(f"{m:g}" for m in SLEEP_MINUTES) + " minutes")
+    with Keyboard(dry_run) as kb:
+        cfg = kb.read_config()
+        if debounce is not None:
+            cfg[CFG_DEBOUNCE] = debounce - 1
+        if tap is not None:
+            cfg[CFG_TAP] = tap
+        if sleep is not None:
+            cfg[CFG_SLEEP] = int(sleep * 2)
+        kb.write(0x04, bytes(cfg))
+
+
 def repair_config(dry_run=False):
     """Rewrite the settings part of the config with known-good values; keeps lighting (bytes 56+)."""
     with Keyboard(dry_run) as kb:
@@ -630,6 +699,33 @@ def repair_config(dry_run=False):
         new = bytearray(GOOD_SETTINGS) + raw[56:]
         new[9], new[10] = (1 if eff == 21 else 0), eff
         kb.write(0x04, bytes(new))
+
+
+def cmd_factory_reset(a):
+    what = "settings, lighting, effect colours and key map (all layers)"
+    what += ", plus your per-key painting and macros" if a.all else " (your per-key painting and macros are kept)"
+    if not (a.yes or a.dry_run):
+        if not sys.stdin.isatty():
+            die("factory-reset needs confirmation: add --yes")
+        if input(f"Reset the keyboard to factory {what}? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("cancelled")
+            return
+    factory_reset(clear_custom=a.all, dry_run=a.dry_run)
+    print("factory reset done — effect: Neon stream")
+
+
+def cmd_keyboard(a):
+    if a.debounce is None and a.tap is None and a.sleep is None:
+        k = get_keyboard_settings()
+        print(f"debounce: {k['debounce']} stages")
+        print(f"tap:      {'off' if not k['tap'] else k['tap']}")
+        sleep = "off" if not k["sleep"] else f"{k['sleep']:g} min"
+        print(f"sleep:    {sleep} (2.4 GHz idle)")
+        return
+    tap = None if a.tap is None else (0 if a.tap.lower() == "off" else int(a.tap))
+    sleep = None if a.sleep is None else (0 if a.sleep.lower() == "off" else float(a.sleep))
+    set_keyboard_settings(a.debounce, tap, sleep, a.dry_run)
+    print("keyboard settings updated")
 
 
 def cmd_repair(a):
@@ -866,6 +962,15 @@ def main():
     sub.add_parser("status", help="show current lighting").set_defaults(f=cmd_status)
     sub.add_parser("repair-config", help="restore known-good keyboard settings if keys stop working "
                    "(cable only)").set_defaults(f=cmd_repair)
+    p = sub.add_parser("keyboard", help="show or change debounce, tap and sleep")
+    p.add_argument("--debounce", type=int, help="2-5 stages (higher = fewer double letters, lower = snappier)")
+    p.add_argument("--tap", help="off or 10-127")
+    p.add_argument("--sleep", help="off or minutes: " + ", ".join(f"{m:g}" for m in SLEEP_MINUTES) + " (2.4 GHz idle)")
+    p.set_defaults(f=cmd_keyboard)
+    p = sub.add_parser("factory-reset", help="factory settings, lighting, colours and key map (like the vendor Reset)")
+    p.add_argument("--all", action="store_true", help="also clear the per-key painting and macros")
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    p.set_defaults(f=cmd_factory_reset)
     p = sub.add_parser("light", help="set lighting effect")
     p.add_argument("effect", help="name or number (see: openaula effects)")
     p.add_argument("-b", "--brightness", type=int, help="0-9")

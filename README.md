@@ -83,7 +83,7 @@ Start it from the app menu (**OpenAula**) or run `openaula-gui`. With `--tray`, 
 |---|---|
 | **Lighting** | Pick an effect. Only the controls that effect uses are shown: brightness, speed, colour with one-click presets, or rainbow. A full-width keyboard below previews the effect. With **Custom (per-key)** it becomes the paint canvas: left-click or drag to paint, right-click to turn a key off. Changes are sent as you make them. |
 | **Keys & macros** | Pick a layer (Base / Fn / Fn2), click a key, then choose *Default*, *Remap to…* (key picker) or *Macro*. |
-| **Settings** | Tray icon (keyboard with battery level, or keyboard only), what closing the window does, battery notifications (low / critical levels, fully charged), the battery shown on the keyboard (one key or number-row gauge, red breathing alert), and starting at login. |
+| **Settings** | Keyboard settings stored on the keyboard (debounce, tap, sleep), tray icon (keyboard with battery level, or keyboard only), what closing the window does, battery notifications (low / critical levels, fully charged), the battery shown on the keyboard (one key or number-row gauge, red breathing alert), starting at login, and **Factory reset**. |
 
 <table>
 <tr>
@@ -134,7 +134,12 @@ openaula macros                                 # list
 openaula macro f12 --clear
 
 openaula reset-keys                             # factory key map on all layers, removes macros
+openaula keyboard                               # show debounce, tap and sleep
+openaula keyboard --debounce 3 --sleep 10       # debounce 2-5 stages; sleep off or 1-20 min (2.4 GHz idle)
+openaula keyboard --tap off                     # tap off, or a sensitivity of 10-127
 openaula repair-config                          # restore known-good settings if keys stop working (cable)
+openaula factory-reset                          # factory settings, lighting, colours, key map (asks first)
+openaula factory-reset --all -y                 # …and clear painting + macros, without asking
 openaula -n light fixed                         # dry run: print the packets instead of sending
 openaula keys                                   # key names
 openaula targets                                # remap targets
@@ -161,7 +166,7 @@ If you change things with the vendor app on Windows, OpenAula won't see those ch
 | Fn layer unreachable | Something replaced Fn. Run `openaula remap fn default`, or map another key to `fn`. |
 | "Press a key…" doesn't capture a combo | The desktop (e.g. KWin) took the shortcut first. Pick the key in the grid and tick the modifiers instead. |
 | **Keyboard stopped typing entirely**, but lighting still works | Its settings block is corrupted. Connect the cable and run `openaula repair-config`. It restores the known-good settings and keeps your lighting. |
-| Want factory settings back | `openaula reset-keys` and `openaula keycolor --clear`. Lighting can be set from the GUI. |
+| Want factory settings back | `openaula factory-reset` (or **Settings → Factory reset…**). It restores the factory settings, lighting, effect colours and key map on all layers, like the vendor app's Reset. Add `--all` to also clear the per-key painting and macros. |
 
 ## Project layout
 
@@ -212,6 +217,9 @@ Every command is HID **feature report `0x06`**, 520 bytes, on interface 1 (vendo
 | `0x03` | key map, pages 0–3 (base, Fn, Fn2, unused) | 128 × `[type, mods, usage_hi, usage_lo]`, ends `00 00 5A A5` |
 | `0x05` | macros | table of `(offset, len)` LE16, then per macro `name_len, UTF-16 name, events…` |
 
+Other settings in the config block (confirmed by capturing the vendor app): byte `3` = debounce − 1 (2–5 stages),
+byte `22` = tap sensitivity (`00` = off, 10–127), byte `24` = 2.4 GHz sleep time in half-minutes (`00` = off, `0a` = 5 min).
+
 Key-map entry types: `00` key (`mods` bitmask + HID usage), `02` consumer/media (16-bit usage), `03` macro
 (`03 01 01 NN`), `07` built-in system function, `08` built-in lighting function, `0d` layer key (`0d 00` = Fn,
 `0d 01` = Fn2; the vendor app also writes these to pages 1–2).
@@ -246,6 +254,13 @@ type 0 = key, 1 = modifier (`E0`–`E7`), 2 = mouse button; delay in ms.
 
 Matrix index = column × 6 + row (Esc = 0, `` ` `` = 1, Tab = 2, Caps = 3, LShift = 4, LCtrl = 5, F1 = 12, …).
 The same index is used for the key map and for per-key colours.
+
+## Factory reset
+
+The vendor app's *Reset* doesn't use a special firmware command: it simply rewrites the key map, palette and settings
+with factory values. OpenAula's `factory-reset` sends the same data, checked byte for byte against a capture of the
+vendor Reset. It also resets two lighting values the vendor Reset leaves untouched (effect 20 and Custom brightness).
+It writes a complete settings block instead of editing the current one, so it also repairs a keyboard whose settings were corrupted.
 
 ## Not done yet
 
