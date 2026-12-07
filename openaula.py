@@ -22,7 +22,7 @@ byte 56+2*effect = brightness (0-9), byte 57+2*effect = speed<<4 | colour slot (
 """
 import argparse, fcntl, glob, json, os, select, sys, tempfile, time
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 VID, PID = 0x258A, 0x010C
 RX_VID, RX_PID = 0x3554, 0xFA09   # 2.4 GHz receiver ("CX 2.4G Wireless Receiver")

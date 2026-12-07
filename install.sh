@@ -30,10 +30,13 @@ had_old_autostart=0
 mkdir -p ~/.local/bin ~/.local/share/applications
 ln -sf "$here/openaula" ~/.local/bin/openaula
 ln -sf "$here/openaula_gui.py" ~/.local/bin/openaula-gui
-cp "$here/openaula.desktop" ~/.local/share/applications/openaula.desktop
+# absolute Exec=: the desktop portal and some launchers do not have ~/.local/bin in PATH,
+# and then reject the entry ("App info not found for openaula")
+gui="$HOME/.local/bin/openaula-gui"
+sed "s|^Exec=.*|Exec=$gui|" "$here/openaula.desktop" > ~/.local/share/applications/openaula.desktop
 echo "installed: ~/.local/bin/openaula, ~/.local/bin/openaula-gui, app menu entry"
 if [ "$1" = "--autostart" ] || [ "$had_old_autostart" = 1 ]; then
     mkdir -p ~/.config/autostart
-    sed 's|^Exec=.*|Exec=openaula-gui --tray|' "$here/openaula.desktop" > ~/.config/autostart/openaula.desktop
+    sed "s|^Exec=.*|Exec=$gui --tray|" "$here/openaula.desktop" > ~/.config/autostart/openaula.desktop
     echo "autostart: tray icon will start on login"
 fi
