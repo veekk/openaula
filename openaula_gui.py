@@ -9,7 +9,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import openaula as core  # noqa: E402
 
-from PySide6.QtCore import QByteArray, QEvent, QObject, QRectF, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QByteArray, QEvent, QObject, QRectF, QRunnable, QSize, QStandardPaths, Qt, QThread, QThreadPool, QTimer, Signal  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
@@ -1647,7 +1647,10 @@ class App:
             return
         self.qt.setApplicationName("openaula")
         self.qt.setApplicationDisplayName(APP_NAME)
-        self.qt.setDesktopFileName("openaula")
+        # Qt registers this id with the xdg-desktop-portal host registry, which fails
+        # with "App info not found" unless openaula.desktop is installed (install.sh)
+        if QStandardPaths.locate(QStandardPaths.ApplicationsLocation, "openaula.desktop"):
+            self.qt.setDesktopFileName("openaula")
         self.qt.setWindowIcon(app_icon())
         self.dev = Device()
         self.settings = load_settings()
